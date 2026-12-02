@@ -32,9 +32,9 @@ export function ZAIServiceSetup(props: { serviceId: DModelsServiceId }) {
   } = useServiceSetup(props.serviceId, ModelVendorZAI);
 
   // derived state
-  const { clientSideFetch, oaiKey: zaiKey, oaiHost: zaiHost } = serviceAccess;
+  const { oaiKey: zaiKey, oaiHost: zaiHost } = serviceAccess;
   const needsUserKey = !serviceHasCloudTenantConfig;
-  const showAdvanced = advanced.on || !!clientSideFetch || !!zaiHost;
+  const showAdvanced = advanced.on || !!zaiHost;
 
   // validate if url is a well formed proper url with zod
   const shallFetchSucceed = !needsUserKey || (!!zaiKey && serviceSetupValid);
@@ -53,7 +53,7 @@ export function ZAIServiceSetup(props: { serviceId: DModelsServiceId }) {
       autoCompleteId='zai-key' label='Z.ai Key'
       rightLabel={<>{needsUserKey
         ? !zaiKey && <ExternalLink level='body-sm' href={ZAI_REG_LINK}>request Key</ExternalLink>
-        : <AlreadySet />}
+        : <AlreadySet overridden={!!zaiKey} />}
       </>}
       value={zaiKey} onChange={value => updateSettings({ zaiKey: value })}
       required={needsUserKey} isError={showKeyError}
@@ -63,18 +63,13 @@ export function ZAIServiceSetup(props: { serviceId: DModelsServiceId }) {
     {showAdvanced && <FormTextField
       autoCompleteId='zai-host'
       title='API Host'
-      tooltip={`An alternative Z.ai API endpoint to use instead of the default 'api.z.ai'.\n\nExample:\n - https://api.z.ai/api/paas`}
+      tooltip={`An alternative Z.ai API endpoint to use instead of the default 'api.z.ai'.\n\nExamples:\n - https://api.z.ai/api/paas (default)\n - https://api.z.ai/api/coding/paas (GLM Coding Plan subscriptions)`}
       placeholder='e.g., https://api.z.ai/api/paas'
       value={zaiHost}
       onChange={text => updateSettings({ zaiHost: text })}
     />}
 
-    {showAdvanced && <SetupFormClientSideToggle
-      visible={!!zaiKey}
-      checked={!!clientSideFetch}
-      onChange={on => updateSettings({ csf: on })}
-      helpText='Connect directly to Z.ai API from your browser instead of through the server.'
-    />}
+    {showAdvanced && <SetupFormClientSideToggle visible={!!zaiKey} notAllowedBy='Z.ai' />}
 
     <SetupFormRefetchButton refetch={refetch} disabled={/*!shallFetchSucceed ||*/ isFetching} loading={isFetching} error={isError} advanced={advanced} />
 

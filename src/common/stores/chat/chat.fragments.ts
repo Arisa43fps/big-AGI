@@ -1,6 +1,9 @@
+import type { Immutable } from '~/common/types/immutable.types';
 import type { LiveFileId } from '~/common/livefile/liveFile.types';
 import { agiId } from '~/common/util/idUtils';
-import { ellipsizeMiddle } from '~/common/util/textUtils';
+import { ellipsizeMiddle, humanReadableHyphenated } from '~/common/util/textUtils';
+
+import { aixIssueFails, aixIssuePlainText, type DAixIssue } from '~/modules/aix/shared/aix.issues';
 
 
 /// Fragments - forward compatible ///
@@ -37,6 +40,7 @@ export type DMessageContentFragment = _DMessageFragmentWrapper<'content',
   | DMessageToolResponsePart      // shown to dev only, response of the llm
   | DMessageHostedResourcePart    // provider-hosted resource (e.g. Anthropic file from Skills) with download affordance
   | DMessageErrorPart             // red message, e.g. non-content application issues
+  | DMessageAixIssuePart          // an issue of a chat generation, as its typed record
   | _SentinelPart
 >;
 
@@ -58,11 +62,12 @@ export type DMessageAttachmentFragment = _DMessageFragmentWrapper<'attachment',
 };
 
 /**
- * Void Fragments: no meaning, pure cosmetic, not stored, not processed
+ * Void Fragments: reasoning, annotations and UI placeholders outside ordinary content.
+ * Reasoning is stored and can be replayed to providers; transient placeholders are removed on completion.
  */
 export type DMessageVoidFragment = _DMessageFragmentWrapper<'void',
   | DVoidModelAnnotationsPart     // (non submitted) model references, citations, etc.
-  | DVoidModelAuxPart             // (non submitted) model auxiliary information, from the model itself
+  | DVoidModelAuxPart             // model reasoning and continuity data; replay depends on the provider
   | DVoidPlaceholderPart          // (non submitted) placeholder to be replaced by another part
   | _SentinelPart
 >;
@@ -89,7 +94,11 @@ type _DMessageFragmentWrapper<TFragment, TPart extends { pt: string }> = {
   ft: TFragment;
   fId: DMessageFragmentId;
   part: TPart;
-  originId?: string;                  // optional, for multi-model, identifies which actor produced this fragment
+  originId?:
+    | 'cha-per-re-um-pre' | 'cha-per-re-um-post' // see DPersona.appChat.DPersonaChatReinforcement
+    | 'cha-live-feed-frame' // camera/screen frame attachments, see sampleLiveFeedsAsFragments
+    | 'cha-live-feed-state' // the live feeds' vision state text appended to the user message, not the prompt
+    | (string & {}); // optional, for multi-model, identifies which actor produced this fragment
   vendorState?: DMessageFragmentVendorState; // optional vendor-specific protocol state (opaque, lossy-safe)
 }
 
@@ -98,22 +107,28 @@ type _DMessageFragmentWrapper<TFragment, TPart extends { pt: string }> = {
  * - Lossy-safe: Can be dropped during conversion/export without breaking functionality.
  * - Graceful-degrade on missing.
  */
-export type DMessageFragmentVendorState = Record<string, unknown> & {
+export type DMessageFragmentVendorState = Record<string, unknown> & DMessageFragmentVendorStateKnown;
+export type DMessageFragmentVendorStateKnown = {
+  // Future: anthropic?: { ... }
   gemini?: {
     thoughtSignature?: string; // Gemini 3+ - echoed back to maintain reasoning context
   };
-  openai?: {
-    // Responses API reasoning item continuity handle.
-    // IMPORTANT: OpenAI-private encryption + server-side item id; never round-trip to xAI.
-    reasoningItem?: { id?: string; encryptedContent?: string; };
-  };
-  xai?: {
-    // xAI Responses API reasoning item continuity handle.
-    // IMPORTANT: xAI-private encryption + server-side item id; never round-trip to OpenAI.
-    reasoningItem?: { id?: string; encryptedContent?: string; };
-  };
-  // Future: anthropic?: { ... }
+  // Responses-API vendors (AixWire_Vendors.RSP_VENDORS in aix.wiretypes.ts): one namespace each, same shape. The handles are
+  // vendor-server-private (encryption keys + item ids): OpenAI's never go to xAI or Meta, and vice versa.
+  metaai?: _DMessageFragmentRspState;
+  openai?: _DMessageFragmentRspState;
+  sakanaai?: _DMessageFragmentRspState;
+  xai?: _DMessageFragmentRspState;
 }
+
+// Responses-API continuity state, one namespace per vendor (mirrors AixWire_Parts._vnd.<AixWire_Vendors.RspVendor>)
+type _DMessageFragmentRspState = {
+  // reasoning item continuity handle (rs_... id + encrypted_content), replayed on follow-up requests to the SAME vendor
+  reasoningItem?: { id?: string; encryptedContent?: string; };
+  // message phase on text fragments: 'commentary' (preamble/progress) vs 'final_answer'; replayed on follow-up requests
+  phase?: 'commentary' | 'final_answer';
+};
+
 
 
 /// Parts - STABLE ///
@@ -126,16 +141,17 @@ export type DMessageTextPart = { pt: 'text', text: string };
 
 export type DMessageErrorPart = { pt: 'error', error: string, hint?: DMessageErrorPartHint };
 
-type DMessageErrorPartHint =
-  // AIX streaming errors (from aixClassifyStreamingError)
-  | 'aix-client-aborted'
-  | 'aix-net-disconnected'
-  | 'aix-request-exceeded'
-  | 'aix-response-captive'
-  | 'aix-net-unknown'
-  | 'aix-processing-error'
-  // Allow custom hints
-  | string;
+/**
+ * An issue of a chat generation, where it arrived, whatever its effect: the record is the data, every reader derives from
+ * it (aix.issues.ts, aix.issues.policy.ts). Not editable. Copied verbatim (structuredClone): a field or code a newer build
+ * added must survive this build. AIX writes no error parts: those stay for stored messages and non-AIX producers.
+ */
+export type DMessageAixIssuePart = { pt: 'aix.issue', issue: DAixIssue };
+
+// Data at rest only: no longer written or read, carried by copies. Before the issue records (DMessageAixIssuePart) AIX
+// stored 'aix-client-aborted', 'aix-net-disconnected', 'aix-request-exceeded', 'aix-response-captive', 'aix-net-unknown',
+// 'aix-processing-error' and the media processing hints here
+type DMessageErrorPartHint = string;
 
 /**
  * @deprecated replaced by DMessageZyncAssetReferencePart to an image asset; here for migration purposes
@@ -243,13 +259,38 @@ type DMessageToolEnvironment = 'upstream' | 'server' | 'client';
 type DMessageToolCodeExecutor = 'gemini_auto_inline' | 'code_interpreter';
 
 
-/** Hosted resource - a provider-hosted resource (e.g. Anthropic container file from Skills/code execution). */
+/**
+ * Hosted resource - any externally-resolvable resource referenced by handle: provider-hosted files
+ * (Anthropic Skills/code-exec, Gemini Files, OpenAI containers) and public URLs (user-added video).
+ *
+ * Invariants (keep these, they prevent data debt):
+ * - AUTHORSHIP IS POSITIONAL: who contributed the resource = the containing message's role, like every
+ *   other part. Never add an author/origin field - a fragment moved across roles re-means correctly.
+ * - `via` names the RESOLVING NAMESPACE (who can turn the handle into bytes), nothing else. Lifecycle is
+ *   structural where it matters (anthropic: containerId present = ephemeral container file, absent = Files API).
+ * - WIRE LAW: user-authored resources never drop silently (native lowering or honest text degradation);
+ *   assistant-authored ones may no-op on replay (their tool results already carry the knowledge).
+ * - Lowering dispatches on role x via; new capabilities (e.g. user Files-API uploads) are new lowering
+ *   cases, never new part shapes.
+ */
 export type DMessageHostedResourcePart = {
   pt: 'hosted_resource';
+  muted?: boolean;  // user state, not identity: keep in chat but lower as honest text (hostedResourceMutedText) instead of media - only settable on 'url' resources for now (the only user-authored via)
   resource:
     | { via: 'anthropic', fileId: string, containerId?: string }
     | { via: 'gemini-file', fileName: string, mimeType: string, isVideo?: boolean /* NOTE: more metadata incl expiration time can be fetched by fileName */ } // [Gemini] Files-API artifact (e.g. Omni video via delivery:uri) - re-fetchable for ~48h via the key-proxied Gemini download route
-    | { via: 'openai-container', fileId: string, containerId: string, filename?: string }; // OpenAI code-interpreter container file
+    | { via: 'openai-container', fileId: string, containerId: string, filename?: string } // OpenAI code-interpreter container file
+    | {
+      // URL-referenced media on a public host (e.g. YouTube, direct .mp4) - the provider fetches it server-side; we never download it
+      via: 'url',
+      url: string,                                // canonical identity: normalized YouTube watch URL or direct https media URL
+      mediaKind: 'video',                         // future: 'audio'
+      mimeType?: string,                          // set for direct media URLs (e.g. 'video/mp4'); absent for YouTube
+      // FUTURE (no producer yet - enable with the trim/sampling UI; kept FLAT so plain {...spread} recreates the resource):
+      // clipStartSec?: number,                   // trim start -> Gemini videoMetadata.startOffset (verified: bills only the slice)
+      // clipEndSec?: number,                     // trim end -> Gemini videoMetadata.endOffset
+      // fps?: number,                            // sampling override -> Gemini videoMetadata.fps (default: 1)
+    };
 };
 
 
@@ -261,6 +302,7 @@ type DVoidModelAnnotationsPart = {
 export type DVoidWebCitation = {
   type: 'citation',
   url: string,
+  vndGemVertexUrl?: string, // the Gemini grounding redirect that url replaced once resolved, kept for a faithful replay
   title: string,
   refNumber?: number,
   pubTs?: number, // publication timestamp
@@ -281,10 +323,14 @@ export type DVoidModelAuxPart = {
 export type DVoidPlaceholderPart = {
   pt: 'ph',
   pText: string,
+  pDetail?: string,        // extra detail for the render (e.g. tooltip)
 
   // render type
   pType?:
-    | 'chat-gen-follow-up',  // a follow-up is being generated
+    | 'chat-gen-follow-up'   // a follow-up is being generated
+    | 'notice',              // neutral dismissible notice (e.g. earlier reasoning dropped): survives generation, deleted by the user
+  pNoticeKind?: 'input-transform' | 'hres-discarded' | 'flow-cont' | 'no-stop-reason' | 'late-issue', // for 'notice': the AIX notice type it came from, for per-kind UI policy (e.g. input-transform yields to errors, flow-cont renders as a divider, no-stop-reason and late-issue: stored before the AIX issue records, which replace them - in data at rest, no longer written)
+  pNoticeLevel?: 'warn', // for 'notice': the sender judged it unexpected (e.g. a reasoning reset inside a paused turn); absent = informational
 
   // operation history for stacked progress UI
   opLog?: readonly DVoidPlaceholderMOp[],
@@ -313,7 +359,8 @@ type DVoidPlaceholderAixControlRetry = {
   rAttempt?: number,  // attempt number (starts from 2 to be clear it's a retry)
   rStrat?: 'cli-ll-reconnect' | 'cli-ll-resume',  // strategy for cli-ll scope (reconnect: new request, resume: continue from handle)
   rCauseHttp?: number,  // HTTP status code if available (e.g., 429, 503, 502)
-  rCauseConn?: string,  // connection error type if available (e.g., 'net-disconnected', 'timeout')
+  rCauseConn?: string,  // cause, if known: the fetch error category (srv-dispatch), the vendor's error code (srv-op), the issue's causeCode (cli-ll); older stored data holds values such as 'net-disconnected'
+  rCalm?: true,  // the retry profile marks the condition as expected (e.g. a busy best-effort tier): render without alarm
 };
 
 
@@ -344,10 +391,6 @@ export function isContentFragment(fragment: DMessageFragment): fragment is DMess
 
 export function isTextContentFragment(fragment: DMessageFragment): fragment is DMessageContentFragment & { part: DMessageTextPart } {
   return fragment.ft === 'content' && fragment.part.pt === 'text';
-}
-
-export function isErrorContentFragment(fragment: DMessageFragment): fragment is DMessageContentFragment & { part: DMessageErrorPart } {
-  return fragment.ft === 'content' && fragment.part.pt === 'error';
 }
 
 export function isAttachmentFragment(fragment: DMessageFragment): fragment is DMessageAttachmentFragment {
@@ -396,12 +439,21 @@ export function isImageRefPart(part: DMessageContentFragment['part'] | DMessageA
   return part.pt === 'image_ref';
 }
 
+/** An image of either generation: a legacy image ref, or a zync asset reference to an image. */
+export function isImagePart(part: DMessageContentFragment['part'] | DMessageAttachmentFragment['part']): boolean {
+  return isImageRefPart(part) || isZyncAssetImageReferencePart(part);
+}
+
 export function isTextPart(part: DMessageContentFragment['part']) {
   return part.pt === 'text';
 }
 
 export function isErrorPart(part: DMessageContentFragment['part']) {
   return part.pt === 'error';
+}
+
+export function isAixIssuePart(part: DMessageContentFragment['part']): part is DMessageAixIssuePart {
+  return part.pt === 'aix.issue';
 }
 
 export function isToolInvocationPart(part: DMessageContentFragment['part']): part is DMessageToolInvocationPart {
@@ -420,6 +472,31 @@ export function isHostedResourcePart(part: DMessageContentFragment['part']): par
   return part.pt === 'hosted_resource';
 }
 
+
+/// Helpers - Failure text: what a message says failed, for callers that show or throw it
+
+/** An error part's text, or the plain text of an issue that failed the generation; null for anything else */
+export function fragmentFailureText(fragment: Immutable<DMessageFragment>): string | null {
+  if (fragment.ft !== 'content') return null;
+  const part = fragment.part;
+  if (part.pt === 'error') return part.error;
+  if (part.pt === 'aix.issue') return aixIssueFails(part.issue) ? aixIssuePlainText(part.issue) : null;
+  return null;
+}
+
+/** The failure of a message: the issue that failed its generation (the first, on a message joined from several), else the last error part */
+export function messageFailureText(fragments: Immutable<DMessageFragment[]>): string | null {
+  for (const fragment of fragments)
+    if (fragment.ft === 'content' && fragment.part.pt === 'aix.issue' && aixIssueFails(fragment.part.issue))
+      return aixIssuePlainText(fragment.part.issue);
+  for (let i = fragments.length - 1; i >= 0; i--) {
+    const fragment = fragments[i];
+    if (fragment.ft === 'content' && fragment.part.pt === 'error')
+      return fragment.part.error;
+  }
+  return null;
+}
+
 export function isAnnotationsPart(part: DMessageVoidFragment['part']) {
   return part.pt === 'annotations';
 }
@@ -434,13 +511,21 @@ export function isPlaceholderPart(part: DMessageVoidFragment['part']) {
 
 
 /// Content Fragments - Creation & Duplication
+//
+// Creators leave out what they are not given: no key holds `undefined`, which storage (JSON) cannot keep. What a
+// creator makes is then deep-equal to its own serialized copy.
 
 export function createTextContentFragment(text: string): DMessageContentFragment {
   return _createContentFragment(_create_Text_Part(text));
 }
 
-export function createErrorContentFragment(error: string, hint?: DMessageErrorPartHint): DMessageContentFragment {
-  return _createContentFragment(_create_Error_Part(error, hint));
+export function createErrorContentFragment(error: string): DMessageContentFragment {
+  return _createContentFragment(_create_Error_Part(error));
+}
+
+/** The record is stored as given: built for this generation, never rebuilt */
+export function createAixIssueContentFragment(issue: DAixIssue): DMessageContentFragment {
+  return _createContentFragment({ pt: 'aix.issue', issue });
 }
 
 export function createZyncAssetReferenceContentFragment(assetUuid: ZYNC_Entity.UUID, refSummary: string | undefined, assetType: 'image' | 'audio', legacyImageRefPart?: DMessageZyncAssetReferencePart['_legacyImageRefPart']): DMessageContentFragment {
@@ -463,8 +548,13 @@ export function create_CodeExecutionResponse_ContentFragment(id: string, error: 
   return _createContentFragment(_create_CodeExecutionResponse_Part(id, error, result, executor, environment));
 }
 
-export function createHostedResourceContentFragment(resource: DMessageHostedResourcePart['resource']): DMessageContentFragment {
-  return _createContentFragment({ pt: 'hosted_resource', resource });
+export function createHostedResourceContentFragment(resource: DMessageHostedResourcePart['resource'], muted?: boolean): DMessageContentFragment {
+  return _createContentFragment({ pt: 'hosted_resource', ...(muted && { muted: true }), resource });
+}
+
+/** Wire form of a muted URL-referenced media part: the referent survives at ~a dozen tokens, the media isn't re-tokenized. */
+export function hostedResourceMutedText(resource: Extract<DMessageHostedResourcePart['resource'], { via: 'url' }>): string {
+  return `[${resource.mediaKind} omitted: ${resource.url}]`;
 }
 
 function _createContentFragment(part: DMessageContentFragment['part']): DMessageContentFragment {
@@ -494,7 +584,46 @@ export function specialContentPartToDocAttachmentFragment(title: string, caption
 }
 
 function _createAttachmentFragment(title: string, caption: string, part: DMessageAttachmentFragment['part'], liveFileId: LiveFileId | undefined): DMessageAttachmentFragment {
-  return { ft: 'attachment', fId: agiId('chat-dfragment' /* -attachment */), title, caption, created: Date.now(), part, liveFileId };
+  return { ft: 'attachment', fId: agiId('chat-dfragment' /* -attachment */), title, caption, created: Date.now(), part, ...(liveFileId && { liveFileId }) };
+}
+
+
+/// Attachment Fragments - Naming
+//
+// Attachments carry two names with distinct jobs:
+// - HUMAN name: what buttons/panes display - resolve it with `attachmentFragmentDocTitle()` (doc parts: l1Title,
+//   then the fragment title, then source filename, then ref)
+// - LLM name: `part.ref` only - the AIX adapters serialize doc parts as a ```ref ... ``` fenced block,
+//   and neither l1Title nor title/caption are sent upstream
+// Writers keep the two aligned: creation derives fragment.title == part.l1Title (and a hyphenated ref)
+// from the source, and renames go through `attachmentFragmentDocRename()` which updates title, l1Title and ref
+// together. `caption` is provenance only ('Pasted', 'From Google Drive', ...), never a name.
+// Data at rest predating these rules already has title == l1Title, so reads need no migration.
+
+/**
+ * Canonical user-facing name of an attachment fragment - single source of truth for display.
+ */
+export function attachmentFragmentDocTitle(fragment: DMessageAttachmentFragment, fallback: string = 'Document'): string {
+  const docPart = isDocPart(fragment.part) ? fragment.part : undefined;
+  return docPart?.l1Title || fragment.title || docPart?.meta?.srcFileName || docPart?.ref || fallback;
+}
+
+/**
+ * Renames an attachment fragment - pure, preserves fId and all other fields.
+ * Doc parts get the full treatment: display title, embedded l1Title, and the LLM-facing ref
+ * (hyphenated form, which the model sees as the fence info string of the doc).
+ * Note: rename is metadata-only and does not bump the doc version (version tracks content edits).
+ */
+export function attachmentFragmentDocRename(fragment: DMessageAttachmentFragment, newName: string): DMessageAttachmentFragment {
+  const title = newName.replace(/\s+/g, ' ').trim(); // names are single-line
+  if (!title) return fragment;
+  if (!isDocPart(fragment.part))
+    return { ...fragment, title };
+  return {
+    ...fragment,
+    title,
+    part: { ...fragment.part, l1Title: title, ref: humanReadableHyphenated(title) },
+  };
 }
 
 
@@ -508,8 +637,8 @@ export function createModelAuxVoidFragment(aType: DVoidModelAuxPart['aType'], aT
   return _createVoidFragment(_create_ModelAux_Part(aType, aText, textSignature, redactedData));
 }
 
-export function createPlaceholderVoidFragment(placeholderText: string, placeholderType?: DVoidPlaceholderPart['pType'], aixControl?: DVoidPlaceholderPart['aixControl'], opLog?: readonly DVoidPlaceholderMOp[]): DMessageVoidFragment {
-  return _createVoidFragment(_create_Placeholder_Part(placeholderText, placeholderType, aixControl, opLog));
+export function createPlaceholderVoidFragment(placeholderText: string, placeholderType?: DVoidPlaceholderPart['pType'], aixControl?: DVoidPlaceholderPart['aixControl'], opLog?: readonly DVoidPlaceholderMOp[], pDetail?: string, pNoticeKind?: DVoidPlaceholderPart['pNoticeKind'], pNoticeLevel?: DVoidPlaceholderPart['pNoticeLevel']): DMessageVoidFragment {
+  return _createVoidFragment(_create_Placeholder_Part(placeholderText, placeholderType, aixControl, opLog, pDetail, pNoticeKind, pNoticeLevel));
 }
 
 function _createVoidFragment(part: DMessageVoidFragment['part']): DMessageVoidFragment {
@@ -524,9 +653,9 @@ function _createSentinelFragment(): _SentinelFragment {
 }
 
 
-export function duplicateDMessageFragments(fragments: Readonly<DMessageFragment[]>, skipVoid: boolean): DMessageFragment[] {
-  return !skipVoid ? fragments.map(_duplicateFragment)
-    : fragments.map(_duplicateFragment).filter(f => f.ft !== 'void');
+/** `skipVoid`: a copy made to send again (attach a message, send as a new message) also drops issue parts: they are not content to resend */
+export function duplicateDMessageFragments(fragments: Immutable<DMessageFragment[]>, skipVoid: boolean): DMessageFragment[] {
+  return (!skipVoid ? fragments : fragments.filter(f => f.ft !== 'void' && !(f.ft === 'content' && f.part.pt === 'aix.issue'))).map(_duplicateFragment);
 }
 
 /**
@@ -534,7 +663,7 @@ export function duplicateDMessageFragments(fragments: Readonly<DMessageFragment[
  * - Preserved: originId, vendorState, mutability
  * - Cleared: fId (new ID), identity (per spec: "removed on duplication (new edit)")
  */
-function _duplicateFragment(fragment: DMessageFragment): DMessageFragment {
+function _duplicateFragment(fragment: Immutable<DMessageFragment>): DMessageFragment {
   switch (fragment.ft) {
     case 'content':
       return _carryMeta(fragment, _createContentFragment(_duplicate_Part(fragment.part)));
@@ -598,7 +727,7 @@ function _create_Doc_Part(vdt: DMessageDocMimeType, data: DMessageDataInline, re
 }
 
 function _create_ImageRef_Part(dataRef: DMessageDataRef, altText?: string, width?: number, height?: number): DMessageImageRefPart {
-  return { pt: 'image_ref', dataRef, altText, width, height };
+  return { pt: 'image_ref', dataRef, ...(altText !== undefined ? { altText } : {}), ...(width !== undefined ? { width } : {}), ...(height !== undefined ? { height } : {}) };
 }
 
 function _create_FunctionCallInvocation_Part(id: string, functionName: string, args: string /*| null*/): DMessageToolInvocationPart {
@@ -640,15 +769,15 @@ function _create_ModelAux_Part(aType: DVoidModelAuxPart['aType'], aText: string,
   };
 }
 
-function _create_Placeholder_Part(placeholderText: string, pType?: DVoidPlaceholderPart['pType'], aixControl?: DVoidPlaceholderPart['aixControl'], opLog?: readonly DVoidPlaceholderMOp[]): DVoidPlaceholderPart {
-  return { pt: 'ph', pText: placeholderText, ...(pType ? { pType } : undefined), ...(opLog ? { opLog: opLog.map(e => ({ ...e })) } : undefined), ...(aixControl ? { aixControl: { ...aixControl } } : undefined) };
+function _create_Placeholder_Part(placeholderText: string, pType?: DVoidPlaceholderPart['pType'], aixControl?: DVoidPlaceholderPart['aixControl'], opLog?: readonly DVoidPlaceholderMOp[], pDetail?: string, pNoticeKind?: DVoidPlaceholderPart['pNoticeKind'], pNoticeLevel?: DVoidPlaceholderPart['pNoticeLevel']): DVoidPlaceholderPart {
+  return { pt: 'ph', pText: placeholderText, ...(pDetail ? { pDetail } : undefined), ...(pType ? { pType } : undefined), ...(pNoticeKind ? { pNoticeKind } : undefined), ...(pNoticeLevel ? { pNoticeLevel } : undefined), ...(opLog ? { opLog: opLog.map(e => ({ ...e })) } : undefined), ...(aixControl ? { aixControl: { ...aixControl } } : undefined) };
 }
 
 function _create_Sentinel_Part(): _SentinelPart {
   return { pt: '_pt_sentinel' };
 }
 
-function _duplicate_Part<TPart extends (DMessageContentFragment | DMessageAttachmentFragment | DMessageVoidFragment)['part']>(part: TPart): TPart {
+function _duplicate_Part<TPart extends (DMessageContentFragment | DMessageAttachmentFragment | DMessageVoidFragment)['part']>(part: Immutable<TPart>): TPart {
   const pt = part.pt;
   switch (pt) {
     case 'doc':
@@ -657,6 +786,9 @@ function _duplicate_Part<TPart extends (DMessageContentFragment | DMessageAttach
 
     case 'error':
       return _create_Error_Part(part.error, part.hint) as TPart;
+
+    case 'aix.issue':
+      return structuredClone(part) as TPart; // verbatim: never rebuilt by field list
 
     case 'reference':
       const rt = part.rt;
@@ -696,7 +828,7 @@ function _duplicate_Part<TPart extends (DMessageContentFragment | DMessageAttach
       return _create_ModelAux_Part(part.aType, part.aText, part.textSignature, part.redactedData) as TPart;
 
     case 'ph':
-      return _create_Placeholder_Part(part.pText, part.pType, part.aixControl, part.opLog) as TPart;
+      return _create_Placeholder_Part(part.pText, part.pType, part.aixControl, part.opLog, part.pDetail, part.pNoticeKind, part.pNoticeLevel) as TPart;
 
     case 'text':
       return _create_Text_Part(part.text) as TPart;
@@ -712,7 +844,7 @@ function _duplicate_Part<TPart extends (DMessageContentFragment | DMessageAttach
         : _create_CodeExecutionResponse_Part(part.id, part.error, part.response.result, part.response.executor, part.environment) as TPart;
 
     case 'hosted_resource':
-      return { pt: 'hosted_resource', resource: { ...part.resource } } as TPart;
+      return { pt: 'hosted_resource', ...(part.muted && { muted: true }), resource: { ...part.resource } } as TPart;
 
     case '_pt_sentinel':
       return _create_Sentinel_Part() as TPart;
@@ -745,10 +877,10 @@ export const DVMimeType = {
 } as const;
 
 export function createDMessageDataInlineText(text: string, mimeType?: string): DMessageDataInline {
-  return { idt: 'text', text, mimeType };
+  return { idt: 'text', text, ...(mimeType !== undefined ? { mimeType } : {}) };
 }
 
-function _duplicate_InlineData(data: DMessageDataInline): DMessageDataInline {
+function _duplicate_InlineData(data: Immutable<DMessageDataInline>): DMessageDataInline {
   switch (data.idt) {
     case 'text':
       return createDMessageDataInlineText(data.text, data.mimeType);
@@ -766,7 +898,7 @@ function _createDMessageDataRefUrl(url: string): Extract<DMessageDataRef, { reft
   return { reftype: 'url', url };
 }
 
-function _duplicate_DataReference(ref: DMessageDataRef): DMessageDataRef {
+function _duplicate_DataReference(ref: Immutable<DMessageDataRef>): DMessageDataRef {
   switch (ref.reftype) {
     case 'dblob':
       return createDMessageDataRefDBlob(ref.dblobAssetId, ref.mimeType, ref.bytesSize);
@@ -795,8 +927,22 @@ export function fragmentsSetOriginId(fragments: ReadonlyArray<Readonly<DMessageF
   return fragments.map(fragment => ({ ...fragment, originId: originId }));
 }
 
+/** True when no actor stamped an originId - in user messages, the fragments the user authored. */
+export function isUnstampedFragment(fragment: Immutable<DMessageFragment>): boolean {
+  return !('originId' in fragment && fragment.originId);
+}
+
+/** Moves only the listed fragments, into the slots they held; the rest keep theirs. A stale list changes nothing. */
+export function reorderFragmentsInSlots<T extends Pick<DMessageFragment, 'fId'>>(fragments: ReadonlyArray<T>, orderedIds: ReadonlyArray<DMessageFragmentId>): ReadonlyArray<T> {
+  const byId = new Map(fragments.map(fragment => [fragment.fId, fragment] as const));
+  const ordered = orderedIds.flatMap(id => byId.get(id) ?? []);
+  if (ordered.length !== orderedIds.length || new Set(orderedIds).size !== orderedIds.length) return fragments;
+  let next = 0;
+  return fragments.map(fragment => orderedIds.includes(fragment.fId) ? ordered[next++] : fragment);
+}
+
 export function splitFragmentsByType(fragments: DMessageFragment[]) {
-  // also see `useFragmentBuckets.ts` which inspired this function
+  // display grouping lives in cmRenderTree.build.ts
   return fragments.reduce((acc, frag) => {
     if (isContentFragment(frag))
       acc.contentFragments.push(frag);
@@ -911,6 +1057,7 @@ export function updateFragmentWithEditedText(
 
       case 'image_ref':
       case 'hosted_resource':
+      case 'aix.issue': // a record: deleted, never rewritten
       case '_pt_sentinel':
         // nothing to do here - not editable
         break;

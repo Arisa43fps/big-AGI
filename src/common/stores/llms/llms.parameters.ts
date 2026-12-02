@@ -70,8 +70,8 @@ interface _BooleanParamDef extends _ParamDefBase<boolean> {
 interface _EnumParamDef<V extends string = string> extends _ParamDefBase<NoInfer<V>> {
   readonly type: 'enum';
   readonly values: readonly V[];
-  /** Per-value pricing multiplier. When the parameter is set to a value listed here, model pricing is multiplied. */
-  readonly enumPriceMultiplier?: { readonly [k in NoInfer<V>]?: number };
+  /** Per-value pricing multiplier, the rate on every model. When the parameter is set to a value listed here, model pricing is multiplied. A model's spec can layer its own rates over it (`enumOverlayXPrice`). */
+  readonly enumXPrice?: { readonly [k in NoInfer<V>]?: number };
 }
 
 /** Zero-cost identity function - TS infers V from `values` only: NoInfer constrains fallback/initial. */
@@ -159,9 +159,9 @@ export const DModelParameterRegistry = {
   llmVndGemEffort: _enumDef({
     label: 'Thinking Level',
     type: 'enum',
-    description: 'Controls internal reasoning depth. When unset, the model decides dynamically.',
-    values: ['minimal', 'low', 'medium', 'high'],
-    // undefined means dynamic (model decides)
+    description: 'Controls internal reasoning depth. When unset, uses the model default.',
+    values: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+    // undefined means the model's default level
   }),
 
   llmVndOaiEffort: _enumDef({
@@ -176,20 +176,15 @@ export const DModelParameterRegistry = {
     label: 'Thinking',
     type: 'enum',
     description: 'Enable or disable extended thinking mode.',
-    values: ['none', 'high', 'max'],
-    // 'max' is for now DeepSeek V4-specific (reasoning_effort=max); other vendors restrict via enumValues
+    values: ['none', 'low', 'high', 'max'],
+    // 'max' is DeepSeek V4 + Kimi Code k3; 'low' is Kimi Code k3-specific; other vendors restrict via enumValues
     // undefined means vendor default (usually 'high', i.e. thinking enabled)
   }),
 
 
   // Anthropic-specific
 
-  llmVndAnt1MContext: {
-    label: '1M Context Window (Beta)',
-    type: 'boolean',
-    description: 'Enable 1M token context window with premium pricing for >200K input tokens',
-    // undefined means off (e.g. default 200K context window)
-  },
+  // REMOVED: llmVndAnt1MContext: boolean; it's GA and not used anymore. data at rest left untouched and fully bw/fw comp between servers and clients.
 
   llmVndAntCodeSandbox: _enumDef({
     label: 'Code Sandbox',
@@ -207,7 +202,7 @@ export const DModelParameterRegistry = {
     // The wire always sends speed:'fast'; the value encodes the per-model PRICE TIER (the cost multiplier differs by model).
     // Each model exposes exactly one tier via its parameterSpec `enumValues`. 'fast' is the legacy alias (=6x) for params stored before tiers existed.
     values: ['fast_2x', 'fast_6x', 'fast'],
-    enumPriceMultiplier: { fast_2x: 2, fast_6x: 6, fast: 6 },
+    enumXPrice: { fast_2x: 2, fast_6x: 6, fast: 6 },
     // undefined means standard speed (omitted from request)
   }),
 
@@ -220,23 +215,38 @@ export const DModelParameterRegistry = {
   },
 
   /**
-   * NOTE: this is being phased out with Opus 4.6 in favor of llmVndAntEffort, while this is implicitly
-   *       adaptive if missing (as-if we had our custom sentinel value of -1).
+   * Anthropic thinking mode, one integer parameter whose value has four meanings:
    *
-   * Important: when this is set to anything other than nullish, it enables Adaptive(-1)/Extended(int > 1024) thinking,
-   * and as a side effect **disables the temperature** in the requests (even when tunneled through OpenRouter). So this
-   * control must disable the UI controls for temperature in both the side panel and the model configuration dialog.
+   * - `undefined`: no preference, the `thinking` field is omitted and the model's own default applies
+   *   (off on 4.x, on for every Claude 5).
+   *
+   * - `-1`: adaptive thinking (4.6+), sent as `thinking: {type: 'adaptive'}` - the model decides when and how much to reason,
+   *         `llmVndAntEffort` sets the depth. Deliberately outside `range` so no slider can produce it:
+   *         it is the `initialValue` on every adaptive model's spec, hidden on most, VISIBLE on Opus 5, Sonnet 5.5 and Haiku 5.5 where the editors
+   *         render it as a Thinking switch (on = -1, off = null).
+   *
+   * - `null`: thinking off, sent as `thinking: {type: 'disabled'}`. Legal on 4.x, Sonnet 5, Opus 5 and Haiku 5.5 (the last two at effort <= high, the adapter clamps);
+   *           sent as `{type: 'between_tools'}` on Sonnet 5.5 (no up-front thinking, effort <= high, clamped);
+   *           rejected by Fable/Mythos 5 and 5.1 and Opus 5.5, where the adapter coerces it to adaptive.
+   *
+   * - `1024..65536`: a manual budget, sent as `thinking: {type: 'enabled', budget_tokens}` - 4.5 and earlier only.
+   *                  4.7+ and every Claude 5 reject budgets, so the adapter coerces a number to adaptive there (a legacy
+   *                  persisted value, or the Max override pushing the range top).
+   *
+   * - `writeFactoryValue` (16384): what a UI writes when the user turns manual thinking on without picking a budget.
+   *
+   * Side effect: any non-nullish value disables temperature (adaptive/extended thinking rejects it, also via OpenRouter),
+   * so both parameter editors lock the temperature control while thinking is on.
    */
   llmVndAntThinkingBudget: {
     label: 'Thinking Budget',
     type: 'integer',
     description: 'Budget for extended thinking',
     range: [1024, 65536],
-    writeFactoryValue: 16384, // special: '-1' is an out-of-range sentinel for 'adaptive' thinking (hidden, used for 4.6+)
-    nullable: { // null means to not turn on thinking at all, and it's the user-overridden equivalent to the param missing
+    writeFactoryValue: 16384,
+    nullable: {
       meaning: 'Disable extended thinking',
     },
-    // undefined means model default
   },
 
   llmVndAntWebDynamic: { // applies to both web search and web fetch when enabled
@@ -293,8 +303,28 @@ export const DModelParameterRegistry = {
     label: 'Bedrock API',
     type: 'enum',
     description: 'Bedrock invocation API for this model',
-    values: ['converse', 'invoke-anthropic', 'mantle'],
+    values: ['converse', 'invoke-anthropic', 'mantle', 'mantle-responses'],
     // undefined is not accepted when this parameter is used
+  }),
+
+
+  // DeepSeek-specific
+  // The web tools of the Messages wire, on deepseek-flash: one parameter per tool - kb/modules/LLM-deepseek-messages.md
+
+  llmVndDeepseekReadUrl: _enumDef({ // implies: LLM_IF_Tools_WebSearch
+    label: 'Read URL',
+    type: 'enum',
+    description: 'Read the pages linked in the message',
+    values: ['auto', 'off'],
+    // undefined means off (same as 'off')
+  }),
+
+  llmVndDeepseekWebSearch: _enumDef({ // implies: LLM_IF_Tools_WebSearch
+    label: 'Web Search',
+    type: 'enum',
+    description: 'Search the web and cite sources; with thinking on, search, open pages and check over several steps',
+    values: ['auto', 'off'],
+    // undefined means off (same as 'off')
   }),
 
 
@@ -304,7 +334,7 @@ export const DModelParameterRegistry = {
     label: 'Aspect Ratio',
     type: 'enum',
     description: 'Controls the aspect ratio of generated images',
-    values: ['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9', '21:9'],
+    values: ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1'], // the API-wide set (2026-10-06); models narrow via enumValues
     // when undefined, the model decides the aspect ratio
   }),
 
@@ -370,14 +400,13 @@ export const DModelParameterRegistry = {
     // undefined means upstream default ('auto'); we only forward when explicitly 'off'
   }),
 
-  // NOTE: we don't have this as a parameter, as for now we use it in tandem with llmVndGeminiGoogleSearch
-  // llmVndGeminiUrlContext: {
-  //   label: 'URL Context',
-  //   type: 'enum',
-  //   description: 'Enable fetching and analyzing content from URLs provided in prompts (up to 20 URLs, 34MB each)',
-  //   values: ['auto'],
-  //   // undefined means off
-  // },
+  llmVndGeminiUrlContext: _enumDef({
+    label: 'URL Context',
+    type: 'enum',
+    description: 'Read content from URLs independently of Google Search (up to 20 URLs, 34MB each)',
+    values: ['auto'],
+    // undefined means off
+  }),
 
 
   // Moonshot-specific parameters
@@ -407,7 +436,21 @@ export const DModelParameterRegistry = {
     type: 'enum',
     description: 'Pro mode performs additional model work for difficult tasks, billed at standard token rates',
     values: ['standard', 'pro'],
-    // undefined means vendor default ('standard')
+    // undefined means vendor default ('standard'); 'standard' stays a legal stored value but is no longer offered by the pickers
+  }),
+
+  llmVndOaiServiceTier: _enumDef({
+    // [2026-09-03, OpenAI] request `service_tier`: 'flex' = slower, batch rates; 'fast' (formerly 'priority') = up to 2.5x faster, 2x rates.
+    // [2026-09-29, OpenAI] 'ultrafast' = up to 6x faster, 6x rates; Responses only, on the models whose enumValues list it (400 elsewhere).
+    // Multipliers apply to every token class after the cache discount; per-call tool fees are flat. The response echoes the tier
+    // actually served ('default' on a downgrade), which the parser turns into the confirmed multiplier (metrics $xPrice).
+    // Every model declares its tiers via parameterSpec `enumValues` - a spec without them would offer 'ultrafast'.
+    label: 'Service Tier',
+    type: 'enum',
+    description: 'Flex: slower at half price. Fast: faster at double price. Ultrafast: fastest at 6x price. Downgrades bill at standard rates.',
+    values: ['flex', 'fast', 'ultrafast'],
+    enumXPrice: { flex: 0.5, fast: 2, ultrafast: 6 },
+    // undefined means standard processing (omitted from the request)
   }),
 
   llmVndOaiVerbosity: _enumDef({
@@ -441,7 +484,12 @@ export const DModelParameterRegistry = {
     label: 'Image Generation',
     type: 'enum',
     description: 'Image generation mode and quality',
-    values: ['mq', 'hq', 'hq_edit' /* precise input editing */, 'hq_png' /* uncompressed */], // our values, not upstream's
+    values: [
+      'mq', // medium
+      'hq', // high
+      'max' // gpt-image-2.5 'max'
+      // former values, now suppressed: 'hq_edit' /* precise input editing */, 'hq_png' /* uncompressed */
+    ], // our values, not upstream's; legacy 'hq_edit'/'hq_png' are mapped to 'hq' at request time
     // undefined means no image generation
   }),
 
@@ -455,14 +503,34 @@ export const DModelParameterRegistry = {
 
 
   // OpenRouter-specific
+  // Web tools run by OpenRouter itself (aix.wiretypes.openrouter.ts); engine values mirror the wire enums, compile-time
+  // checked in openrouter.webtools.ts
 
   llmVndOrtWebSearch: _enumDef({ // implies: LLM_IF_Tools_WebSearch
     label: 'Web Search',
     type: 'enum',
-    description: 'Enable OpenRouter web search (uses native search for OpenAI/Anthropic, Exa for others)',
-    values: ['auto'],
+    description: 'Web search run by OpenRouter; Auto picks native or Exa',
+    values: [
+      'auto', // original type to discriminate on/off
+      'native', 'exa', 'parallel', 'firecrawl', 'perplexity', // [OpenRouter, 2026-09-08] added types for engine specialization
+    ],
+    // undefined means off; 'auto' is also the pre-2026-09-08 plain on-switch
+  }),
+
+  llmVndOrtWebFetch: _enumDef({ // implies: LLM_IF_Tools_WebSearch
+    label: 'Web Fetch',
+    type: 'enum',
+    description: 'Web fetch run by OpenRouter: the model reads pages by URL',
+    values: ['auto', 'native', 'exa', 'openrouter', 'firecrawl', 'parallel'], // [OpenRouter, 2026-09-08] differentiated search vs fetch
     // undefined means off
   }),
+
+  llmVndOrtWebToolsAdvanced: {
+    label: 'Web Tools Options',
+    type: 'string',
+    description: 'Depth and limits for OpenRouter web search and fetch',
+    // undefined means OpenRouter defaults; a JSON string, codec in openrouter.webtools.ts
+  },
 
 
   // Perplexity-specific parameters
@@ -588,6 +656,12 @@ export interface DModelParameterSpec<T extends DModelParameterId> {
    * Example: llmVndOaiEffort registry has 6 values, but a specific model may only support ['low', 'medium', 'high'].
    */
   enumValues?: readonly DModelParameterValue<T>[];
+  /**
+   * (optional, rare) For enum params whose registry definition has an `enumXPrice` (the rate on every model): this
+   * model's own rates for some values, layered over the definition's. Values not listed keep the definition's rate.
+   * Example: OpenAI's `fast` is 2x on most models, `{ fast: 2.5 }` on GPT-5.5 (its `flex` stays at the definition's 0.5).
+   */
+  enumOverlayXPrice?: { readonly [value: string]: number };
 }
 
 
@@ -625,36 +699,16 @@ export function applyModelParameterSpecsInitialValues(destValues: DModelParamete
 
 
 export function getAllModelParameterValues(initialParameters: undefined | DModelParameterValues, userParameters?: DModelParameterValues): DModelParameterValues {
-  return {
+  const values: DModelParameterValues = {
     ...LLMImplicitParametersRuntimeFallback,
     ...initialParameters,
     ...userParameters,
   };
-}
 
+  // LEGACY persisted values: the store drops unknown enum strings only when the service is re-listed, and keeps non-strings and persona/chat values; migrate here (feeds both the UI and the AIX request)
+  const imageGeneration: unknown = values.llmVndOaiImageGeneration;
+  if (imageGeneration === true) values.llmVndOaiImageGeneration = 'mq'; // pre-enum boolean
+  else if (imageGeneration === 'hq_edit' || imageGeneration === 'hq_png') values.llmVndOaiImageGeneration = 'hq'; // dropped 2026-09-09: input_fidelity is rejected by gpt-image-2+, uncompressed PNG saving never landed
 
-/**
- * NOTE: this is actually only used for `llmResponseTokens` from the Composer for now (!)
- */
-export function getModelParameterValueWithFallback<T extends DModelParameterId>(
-  paramId: T,
-  initialValues: undefined | DModelParameterValues,
-  userValues: undefined | DModelParameterValues,
-  fallbackValue: DModelParameterValue<T>,
-): DModelParameterValue<T> {
-
-  // check user values first
-  if (userValues && paramId in userValues) {
-    const value = userValues[paramId];
-    if (value !== undefined) return value;
-  }
-
-  // then check initial values
-  if (initialValues && paramId in initialValues) {
-    const value = initialValues[paramId];
-    if (value !== undefined) return value;
-  }
-
-  // then try provided fallback
-  return fallbackValue;
+  return values;
 }

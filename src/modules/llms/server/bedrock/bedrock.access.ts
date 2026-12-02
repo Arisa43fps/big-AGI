@@ -22,9 +22,12 @@ import { AwsClient } from 'aws4fetch';
 
 import { env } from '~/server/env.server';
 
+import { LLM_APP_IDENTITY_HEADERS } from '../../shared/llm.appIdentity';
+
 
 // configuration
 const DEFAULT_BEDROCK_REGION = 'us-east-1'; // default region for Bedrock, used if not provided by client or env
+const AWS_REGION_REGEX = /^[a-z]{2}(-[a-z]+)+-\d+$/i; // e.g. us-east-1, ap-southeast-2, us-gov-west-1 - any case: hostnames are case-insensitive
 
 
 // --- Schema ---
@@ -37,7 +40,7 @@ export const bedrockAccessSchema = z.object({
   bedrockSecretAccessKey: z.string().trim(),
   bedrockSessionToken: z.string().trim().nullable(),
   bedrockRegion: z.string().trim(),
-  clientSideFetch: z.boolean(),
+  clientSideFetch: z.boolean().optional(),
 });
 
 
@@ -49,28 +52,38 @@ type BedrockAuthSigV4 = { type: 'sigv4'; accessKeyId: string; secretAccessKey: s
 /** Resolve Bedrock authentication. */
 function _bedrockResolveAuth(access: BedrockAccessSchema): BedrockAuthBearer | BedrockAuthSigV4 {
 
-  // 1. Client bearer token (highest priority)
-  let region = access.bedrockRegion || DEFAULT_BEDROCK_REGION; // client-provided region
+  // 1A. Client bearer token (highest priority)
+  let clientRegion = access.bedrockRegion || DEFAULT_BEDROCK_REGION; // client-provided region
+  if (access.bedrockBearerToken || (access.bedrockAccessKeyId && access.bedrockSecretAccessKey))
+    _bedrockValidateRegion(clientRegion); // interpolated into hostnames - must not steer requests elsewhere
   if (access.bedrockBearerToken)
-    return { type: 'bearer', bearerToken: access.bedrockBearerToken, region };
+    return { type: 'bearer', bearerToken: access.bedrockBearerToken, region: clientRegion };
 
-  // 2. Client IAM credentials
+  // 1B. Client IAM credentials
   if (access.bedrockAccessKeyId && access.bedrockSecretAccessKey)
-    return { type: 'sigv4', accessKeyId: access.bedrockAccessKeyId, secretAccessKey: access.bedrockSecretAccessKey, sessionToken: access.bedrockSessionToken || undefined, region };
+    return { type: 'sigv4', accessKeyId: access.bedrockAccessKeyId, secretAccessKey: access.bedrockSecretAccessKey, sessionToken: access.bedrockSessionToken || undefined, region: clientRegion };
 
-  // 3. Server bearer token
-  region = env.BEDROCK_REGION || DEFAULT_BEDROCK_REGION; // server-provided region (ignores client for security reasons)
+  // 2A. Server bearer token
+  const serverRegion = env.BEDROCK_REGION || DEFAULT_BEDROCK_REGION; // server-provided region (ignores client for security reasons)
   if (env.BEDROCK_BEARER_TOKEN)
-    return { type: 'bearer', bearerToken: env.BEDROCK_BEARER_TOKEN, region };
+    return { type: 'bearer', bearerToken: env.BEDROCK_BEARER_TOKEN, region: serverRegion };
 
-  // 4. Server IAM credentials
+  // 2B. Server IAM credentials
   if (env.BEDROCK_ACCESS_KEY_ID && env.BEDROCK_SECRET_ACCESS_KEY)
-    return { type: 'sigv4', accessKeyId: env.BEDROCK_ACCESS_KEY_ID, secretAccessKey: env.BEDROCK_SECRET_ACCESS_KEY, sessionToken: env.BEDROCK_SESSION_TOKEN || undefined, region };
+    return { type: 'sigv4', accessKeyId: env.BEDROCK_ACCESS_KEY_ID, secretAccessKey: env.BEDROCK_SECRET_ACCESS_KEY, sessionToken: env.BEDROCK_SESSION_TOKEN || undefined, region: serverRegion };
 
   throw new TRPCError({
     code: 'BAD_REQUEST',
     message: 'Missing AWS credentials. Add your Bedrock API Key or IAM Access Key on the UI (Models Setup) or server side (your deployment).',
   });
+}
+
+function _bedrockValidateRegion(region: string): void {
+  if (!AWS_REGION_REGEX.test(region))
+    throw new TRPCError({
+      code: 'BAD_REQUEST',
+      message: `Invalid AWS region "${region.slice(0, 40)}". Use a region code such as us-east-1.`,
+    });
 }
 
 /** Resolve the Bedrock region from access config. */
@@ -135,11 +148,14 @@ export async function bedrockAccessAsync(
   });
 
   // sign the request - uses SubtleCrypto
+  // NOTE: every header we send must be in THIS object - anything added later is outside
+  // SignedHeaders and ignored. aws4fetch leaves 'user-agent' unsigned by design.
   const signedRequest = await awsClient.sign(url, {
     method,
     headers: {
       'Accept': 'application/json',
       ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+      ...LLM_APP_IDENTITY_HEADERS,
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
   } satisfies RequestInit);

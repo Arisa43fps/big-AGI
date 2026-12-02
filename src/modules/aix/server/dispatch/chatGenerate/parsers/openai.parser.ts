@@ -1,16 +1,18 @@
-import { safeErrorString } from '~/server/wire';
+import { openRouterErrorMetadataString, safeErrorString } from '~/server/wire';
 import { serverSideId } from '~/server/trpc/trpc.nanoid';
 
 import type { AixWire_Particles } from '../../../api/aix.wiretypes';
-import type { ChatGenerateParseFunction } from '../chatGenerate.dispatch';
-import type { IParticleTransmitter } from './IParticleTransmitter';
-import { IssueSymbols } from '../ChatGenerateTransmitter';
+import { aixIssueCodeShaped } from '../../../../shared/aix.issues';
+import type { ChatGenerateParseContext, ChatGenerateParseFunction } from '../chatGenerate.dispatch';
+import type { IParticleTransmitter, ParticleDialectIssue } from './IParticleTransmitter';
 
 import { convert_Base64_To_UInt8Array, convert_UInt8Array_To_Base64 } from '~/common/util/blobUtils';
 
 import { OpenAIWire_API_Chat_Completions } from '../../wiretypes/openai.wiretypes';
 import { calculateDurationMs, createWAVFromPCM } from './gemini.audioutils';
-import { openAIUpstreamErrorLogLevel } from './openai.error-severity';
+import { openAITransientErrorToHttpStatus, openAIUpstreamErrorLogLevel } from './openai.error-severity';
+
+import { OperationRetrySignal } from '../chatGenerate.operation-retry';
 
 
 /**
@@ -34,7 +36,7 @@ import { openAIUpstreamErrorLogLevel } from './openai.error-severity';
  *    - the temporal order of the chunks implies the beginning/end of a tool call.
  * - There's no explicit end in this data protocol, but it's handled in the caller with a sse:[DONE] event.
  */
-export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunction {
+export function createOpenAIChatCompletionsChunkParser(ortFetchCountable = false): ChatGenerateParseFunction {
   const parserCreationTimestamp = Date.now();
   let hasBegun = false;
   let hasWarned = false;
@@ -46,6 +48,10 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
 
   // [OpenRouter] Provider routing info - extracted from raw JSON before Zod strips it
   let openRouterProviderInfraSent = false;
+  // whether the user has been shown any output: from then on a whole-operation retry would wipe it and bill it twice
+  let hasStreamedOutput = false;
+  // whether the finish's issue (a filter, an error finish) was stated: a streamed finish can repeat
+  let stopIssueStated = false;
 
   // Supporting structure to accumulate the assistant message
   const accumulator: {
@@ -69,7 +75,7 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
     audio: null,
   };
 
-  return function(pt: IParticleTransmitter, eventData: string) {
+  return function(pt: IParticleTransmitter, eventData: string, _eventName?: string, context?: ChatGenerateParseContext) {
 
     // Time to first event
     if (timeToFirstEvent === undefined)
@@ -84,9 +90,9 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
     if (chunkData?.type === 'keepalive')
       return;
 
-    // [OpenRouter/others] transmits upstream errors pre-parsing (object wouldn't be valid)
-    if (_forwardOpenRouterDataError(chunkData, pt))
-      return;
+    // [OpenRouter/others] transmits upstream errors pre-parsing (object wouldn't be valid); the error ends the read
+    if (_forwardOpenRouterDataError(chunkData, pt, hasStreamedOutput ? undefined : context))
+      return pt.setDialectEnded('issue-dialect');
 
     // [OpenAI] Obfuscation message with no data -> skip
     if (!chunkData?.['choices'] && chunkData?.['obfuscation']) {
@@ -129,10 +135,12 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
       pt.setModelName(json.model);
     }
 
-    // [OpenAI] an upstream error will be handled gracefully and transmitted as text (throw to transmit as 'error')
+    // [OpenAI] an upstream error without a `message` (the ones with it were forwarded above): fails the generation and ends the read
     if (json.error) {
       // FIXME: potential point for throwing OperationRetrySignal
-      return pt.setDialectTerminatingIssue(safeErrorString(json.error) || 'unknown.', IssueSymbols.Generic, openAIUpstreamErrorLogLevel(json.error));
+      // return _transmitOrRetryUpstreamError(json.error, pt, hasStreamedOutput ? undefined : context);
+      pt.addDialectIssue(_inBandErrorFacts(json.error), openAIUpstreamErrorLogLevel(json.error));
+      return pt.setDialectEnded('issue-dialect');
     }
 
     // [OpenAI] if there's a warning, log it once
@@ -148,7 +156,7 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
 
     // -> Stats (the usage chunk is the streaming terminal signal; timing survives even without token counts)
     if (json.usage) {
-      pt.updateMetrics(_fromOpenAIMetrics(json.usage, parserCreationTimestamp, timeToFirstEvent));
+      pt.updateMetrics(_fromOpenAIMetrics(json.usage, parserCreationTimestamp, timeToFirstEvent, ortFetchCountable));
       // [OpenAI] Expected correct case: the last object has usage, but an empty choices array
       if (!json.choices.length)
         return;
@@ -170,6 +178,10 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
         metricsUpdate.dtStart = timeToFirstEvent;
       pt.updateMetrics(metricsUpdate);
     }
+
+    // [OpenAI-compatible relays, 2026-11] an empty chunk, `{"object":"chat.completion.chunk","choices":[]}`: nothing to read
+    if (!json.choices.length)
+      return;
 
     // expect: 1 completion, or stop
     if (json.choices.length !== 1)
@@ -213,7 +225,7 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
     // }
 
 
-    for (const { index, delta, finish_reason } of json.choices) {
+    for (const { index, delta, finish_reason, native_finish_reason } of json.choices) {
 
       // n=1 -> single Choice only
       if (index !== 0 && index !== undefined /* [OpenRouter->Gemini] */)
@@ -222,6 +234,10 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
       // handle missing content
       if (!delta)
         throw new Error(`server response missing content (finish_reason: ${finish_reason})`);
+
+      // any non-empty delta field besides the role is output (text, reasoning, tool calls, audio, images, ..)
+      if (!hasStreamedOutput && Object.entries(delta).some(([key, value]) => key !== 'role' && value !== null && value !== '' && !(Array.isArray(value) && !value.length)))
+        hasStreamedOutput = true;
 
       // delta: Reasoning Content [Deepseek, 2025-01-20]
       let deltaHasReasoning = false;
@@ -258,10 +274,21 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
         }
 
       }
+      // delta: plain 'reasoning' string [2026-08-16] - hosts that emit delta.reasoning and no reasoning_content: Modular Cloud
+      // z-ai/glm-5.2 + moonshotai/kimi-k2.7-code (minimax-m3 on the same host uses reasoning_content - per-model, not per-host),
+      // Groq + Cerebras gpt-oss-120b, TogetherAI DeepSeek-V4-Flash - all previously declared-but-dropped reasoning.
+      // Last in the chain: OpenRouter/Nous send the same text in both 'reasoning' and 'reasoning_details', handled above.
+      else if (typeof delta.reasoning === 'string' && delta.reasoning) {
+
+        pt.appendReasoningText(delta.reasoning);
+        deltaHasReasoning = true;
+
+      }
 
       // delta: Text
       if (typeof delta.content === 'string' &&
-        (!deltaHasReasoning || delta.content) // suppress if reasoning and empty
+        (!deltaHasReasoning || delta.content) && // suppress if reasoning and empty
+        (!stopIssueStated || delta.content) // [OpenRouter] the usage chunk repeats the finish with an empty content: after the finish's issue it would open an empty text part
       ) {
 
         accumulator.content = (accumulator.content || '') + delta.content;
@@ -282,6 +309,11 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
                 // Handle other thinking part types if necessary
                 console.log('AIX: OpenAI-dispatch: unexpected thinking part type from Mistral:', thinkingPart);
               }
+          }
+          // [Mistral, 2026-11-17]
+          else if (contentBlock.type === 'text' && typeof contentBlock.text === 'string') {
+            accumulator.content = (accumulator.content || '') + contentBlock.text;
+            pt.appendAutoText_weak(contentBlock.text);
           } else {
             // Handle other content types if necessary
             console.log('AIX: OpenAI-dispatch: unexpected content block type from Mistral:', contentBlock);
@@ -296,7 +328,7 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
       for (const deltaToolCall of (delta.tool_calls || [])) {
 
         // validation
-        if (deltaToolCall.type !== undefined && deltaToolCall.type !== 'function'
+        if (deltaToolCall.type != null && deltaToolCall.type !== 'function'
           && deltaToolCall.type !== 'builtin_function' // [Moonshot, 2025-11-09] Support Moonshot-over-OpenAI builtin tools
         )
           throw new Error(`unexpected tool_call type: ${deltaToolCall.type}`);
@@ -313,7 +345,7 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
             },
           };
           pt.startFunctionCallInvocation(created.id, created.function.name, 'incr_str', created.function.arguments);
-          break;
+          continue; // not 'break': a chunk can carry several calls (Mistral, Cerebras and NVIDIA send parallel calls whole, in one chunk)
         }
 
         // Updating arguments
@@ -381,7 +413,8 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
                 pt.setTokenStopReason('ok');
               } catch (error) {
                 console.warn('[OpenAI] Failed to process streaming audio:', error);
-                pt.setDialectTerminatingIssue(`Failed to process audio: ${error}`, null, 'srv-warn');
+                pt.addDialectIssue({ code: 'dispatch-parse', text: _AUDIO_FAILED_TEXT, detail: safeErrorString(error) ?? undefined }, 'srv-warn');
+                pt.setDialectEnded('issue-dialect');
               }
             } else
               console.warn('[OpenAI] Ignoring audio expires_at without a valid audio stream');
@@ -408,18 +441,20 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
       // Token Stop Reason - usually missing in all but the last chunk, but we don't rely on it
       if (finish_reason) {
         // [Z.ai, 2026-02-26] 'network_error' is an upstream error, not a normal stop reason
-        if (finish_reason === 'network_error')
-          pt.setDialectTerminatingIssue('Upstream network error.', IssueSymbols.Generic, 'srv-warn');
-        else {
-          const tokenStopReason = _fromOpenAIFinishReason(finish_reason);
+        if (finish_reason === 'network_error') {
+          pt.addDialectIssue(_NETWORK_ERROR_ISSUE, 'srv-warn');
+          pt.setDialectEnded('issue-dialect');
+        } else {
+          const [tokenStopReason, stopIssue] = _fromFinish(finish_reason, native_finish_reason);
           if (tokenStopReason !== null)
             pt.setTokenStopReason(tokenStopReason);
+          // once: a streamed finish can repeat (the usage chunk repeats it)
+          if (stopIssue && !stopIssueStated) {
+            stopIssueStated = true;
+            pt.addDialectIssue(stopIssue, tokenStopReason === 'cg-issue' ? 'srv-warn' : false);
+          }
         }
       }
-
-      // Note: not needed anymore - Workaround for implementations that don't send the [DONE] event
-      // if (finish_reason === 'max_tokens')
-      //   pt.setDialectTerminatingIssue('finish-reason');
 
     } // .choices[]
 
@@ -429,18 +464,18 @@ export function createOpenAIChatCompletionsChunkParser(): ChatGenerateParseFunct
 
 /// OpenAI non-streaming ChatCompletions
 
-export function createOpenAIChatCompletionsParserNS(): ChatGenerateParseFunction {
+export function createOpenAIChatCompletionsParserNS(ortFetchCountable = false): ChatGenerateParseFunction {
   const parserCreationTimestamp = Date.now();
   let progressiveCitationNumber = 1;
 
-  return function(pt: IParticleTransmitter, eventData: string) {
+  return function(pt: IParticleTransmitter, eventData: string, _eventName?: string, context?: ChatGenerateParseContext) {
 
     // Throws on malformed event data
     const completeData = JSON.parse(eventData);
 
     // [OpenRouter/others] transmits upstream errors pre-parsing (object wouldn't be valid)
-    if (_forwardOpenRouterDataError(completeData, pt))
-      return;
+    if (_forwardOpenRouterDataError(completeData, pt, context))
+      return pt.setDialectEnded('issue-dialect');
 
     // [OpenAI] we don't know yet if warning messages are sent in non-streaming - for now we log
     if (completeData.warning)
@@ -467,13 +502,13 @@ export function createOpenAIChatCompletionsParserNS(): ChatGenerateParseFunction
       pt.setModelName(json.model);
 
     // -> Metrics: timing always, tokens only when the usage block carries them (#1149)
-    pt.updateMetrics(_fromOpenAIMetrics(json.usage, parserCreationTimestamp, undefined));
+    pt.updateMetrics(_fromOpenAIMetrics(json.usage, parserCreationTimestamp, undefined, ortFetchCountable));
 
     // Assumption/validate: expect 1 completion, or stop
     if (json.choices.length !== 1)
       throw new Error(`expected 1 completion, got ${json.choices.length}`);
 
-    for (const { index, message, finish_reason } of json.choices) {
+    for (const { index, message, finish_reason, native_finish_reason } of json.choices) {
 
       // n=1 -> single Choice only
       if (index !== 0)
@@ -512,25 +547,36 @@ export function createOpenAIChatCompletionsParserNS(): ChatGenerateParseFunction
         throw new Error(`unexpected message content type: ${typeof message.content}`);
 
       // [DeepSeek, 2026-04-24] Non-streaming reasoning_content -> 'ma' reasoning part (mirror of streaming path above)
-      if (typeof message.reasoning_content === 'string' && message.reasoning_content)
+      let messageHasReasoning = false;
+      if (typeof message.reasoning_content === 'string' && message.reasoning_content) {
         pt.appendReasoningText(message.reasoning_content);
+        messageHasReasoning = true;
+      }
 
       // [OpenRouter, 2025-01-20] Handle structured reasoning_details
       if (Array.isArray(message.reasoning_details)) {
         for (const reasoningDetail of message.reasoning_details) {
           if (reasoningDetail.type === 'reasoning.text') {
-            if (typeof reasoningDetail.text === 'string')
+            if (typeof reasoningDetail.text === 'string') {
               pt.appendReasoningText(reasoningDetail.text);
+              messageHasReasoning = true;
+            }
             // else: empty reasoning chunk, e.g. "{ type: 'reasoning.text' }", skip
           } else if (reasoningDetail.type === 'reasoning.summary' && typeof reasoningDetail.summary === 'string') {
             // pt.appendReasoningText(`[Summary] ${reasoningDetail.summary}`);
             pt.appendReasoningText(reasoningDetail.summary);
+            messageHasReasoning = true;
           } else if (reasoningDetail.type === 'reasoning.encrypted') {
             // reasoning happened but not returned, skip
           } else
             console.log('AIX: OpenAI-dispatch-NS: unexpected reasoning detail type:', reasoningDetail);
         }
       }
+
+      // [2026-08-16] plain 'reasoning' string (Modular glm-5.2/kimi-k2.7-code return it with reasoning_content: null; also Groq/Cerebras
+      // gpt-oss-120b, Together DeepSeek-V4-Flash), fallback only - mirror of the streaming path above
+      if (!messageHasReasoning && typeof message.reasoning === 'string' && message.reasoning)
+        pt.appendReasoningText(message.reasoning);
 
       // message: Tool Calls
       for (const toolCall of (message.tool_calls || [])) {
@@ -546,16 +592,6 @@ export function createOpenAIChatCompletionsParserNS(): ChatGenerateParseFunction
         pt.startFunctionCallInvocation(toolCall.id, toolCall.function.name, 'incr_str', toolCall.function.arguments);
         pt.endMessagePart();
       } // .choices.tool_calls[]
-
-      // Token Stop Reason - expected to be set
-      // [Z.ai, 2026-02-26] 'network_error' is an upstream error, not a normal stop reason
-      if (finish_reason === 'network_error')
-        pt.setDialectTerminatingIssue('Upstream network error.', IssueSymbols.Generic, 'srv-log');
-      else {
-        const tokenStopReason = _fromOpenAIFinishReason(finish_reason);
-        if (tokenStopReason !== null)
-          pt.setTokenStopReason(tokenStopReason);
-      }
 
       // [OpenAI, 2025-03-11] message: Annotations[].url_citation
       if (message.annotations !== undefined) {
@@ -581,7 +617,8 @@ export function createOpenAIChatCompletionsParserNS(): ChatGenerateParseFunction
           pt.appendAudioInline(a.mimeType, a.base64Data, message.audio.transcript || 'OpenAI Generated Audio', `OpenAI ${json.model || ''}`.trim(), a.durationMs);
         } catch (error) {
           console.warn('[OpenAI] Failed to process audio:', error);
-          pt.setDialectTerminatingIssue(`Failed to process audio: ${error}`, null, 'srv-warn');
+          pt.addDialectIssue({ code: 'dispatch-parse', text: _AUDIO_FAILED_TEXT, detail: safeErrorString(error) ?? undefined }, 'srv-warn');
+          pt.setDialectEnded('issue-dialect');
         }
       }
 
@@ -598,6 +635,19 @@ export function createOpenAIChatCompletionsParserNS(): ChatGenerateParseFunction
             }
           }
         }
+      }
+
+      // Token Stop Reason - expected to be set; after the content above, which can still fail
+      // [Z.ai, 2026-02-26] 'network_error' is an upstream error, not a normal stop reason
+      if (finish_reason === 'network_error') {
+        pt.addDialectIssue(_NETWORK_ERROR_ISSUE, 'srv-log');
+        pt.setDialectEnded('issue-dialect');
+      } else {
+        const [tokenStopReason, stopIssue] = _fromFinish(finish_reason, native_finish_reason);
+        if (tokenStopReason !== null)
+          pt.setTokenStopReason(tokenStopReason);
+        if (stopIssue)
+          pt.addDialectIssue(stopIssue, tokenStopReason === 'cg-issue' ? 'srv-warn' : false);
       }
 
     } // .choices[]
@@ -645,7 +695,7 @@ function _fromOpenAIFinishReason(finish_reason: string | null | undefined) {
     case 'end_turn': // [OpenRouter] Anthropic Claude 3.5 backend
     case 'COMPLETE': // [OpenRouter] Command R+
     case 'eos': // [OpenRouter] Phind: CodeLlama
-    case 'STOP': // [TLUS?]
+    case 'STOP': // some OpenAI-compatible gateways upper-case it
       return 'ok';
 
     // [OpenAI] finished due to requesting tool+ to be called
@@ -666,7 +716,33 @@ function _fromOpenAIFinishReason(finish_reason: string | null | undefined) {
   return null;
 }
 
-function _fromOpenAIMetrics(usage: OpenAIWire_API_Chat_Completions.Response['usage'], parserCreationTimestamp: number, timeToFirstEvent: number | undefined): AixWire_Particles.CGSelectMetrics {
+/**
+ * The stop reason of a finish, and the issue that explains it when the finish is a filter or an error. The parser states the
+ * issue once, after the stop reason, and does not end the read: the usage chunk that follows still counts.
+ * - a filter stop carries the vendor's finish reason ([OpenRouter] the provider's own, when given); its sentence is the stop reason's
+ * - [OpenRouter] finish_reason 'error', one of its normalized values: the provider failed the reply, or stopped it for a
+ *   reason with no normalized name; native_finish_reason is the provider's own
+ */
+function _fromFinish(finishReason: string | null | undefined, nativeFinishReason: string | null | undefined): [AixWire_Particles.GCTokenStopReason | null, ParticleDialectIssue | undefined] {
+  if (finishReason === 'error') {
+    const causeCode = nativeFinishReason || undefined;
+    // [OpenRouter -> Gemini] a recitation stop arrives as 'error'
+    if (nativeFinishReason === 'RECITATION')
+      return ['filter-recitation', { code: 'model-filter', causeCode }];
+    return ['cg-issue', { causeCode, text: `The provider ended the reply with an error${nativeFinishReason ? ` (${nativeFinishReason})` : ''}.` }];
+  }
+  const tokenStopReason = _fromOpenAIFinishReason(finishReason);
+  const vendorReason = nativeFinishReason || finishReason;
+  return [tokenStopReason, tokenStopReason?.startsWith('filter-') && vendorReason ? { code: 'model-filter', causeCode: vendorReason } : undefined];
+}
+
+/** [Z.ai] finish_reason 'network_error': the vendor's only words are the finish reason */
+const _NETWORK_ERROR_ISSUE: ParticleDialectIssue = { text: 'The service reported a network error.', causeCode: 'network_error' };
+
+/** Our conversion of the model's PCM16 audio failed: the detail is the conversion's error */
+const _AUDIO_FAILED_TEXT = 'The audio the model generated could not be processed.';
+
+function _fromOpenAIMetrics(usage: OpenAIWire_API_Chat_Completions.Response['usage'], parserCreationTimestamp: number, timeToFirstEvent: number | undefined, ortFetchCountable: boolean): AixWire_Particles.CGSelectMetrics {
 
   // Time Metrics - measured locally (parser-creation -> now), independent of the upstream `usage` block.
   // Emitted UNCONDITIONALLY so the run duration (`dtAll`) survives even when a provider omits usage or its
@@ -742,19 +818,90 @@ function _fromOpenAIMetrics(usage: OpenAIWire_API_Chat_Completions.Response['usa
     if (typeof usage.cost === 'number') {
       // OpenRouter sends cost directly as a number
       metricsUpdate.$cReported = Math.round(usage.cost * 100 * 10000) / 10000;
+    } else if (typeof usage.cost === 'string') {
+      // [OpenAI-compatible relays, 2026-11] the same, as a decimal string
+      const cost = Number(usage.cost);
+      if (Number.isFinite(cost))
+        metricsUpdate.$cReported = Math.round(cost * 100 * 10000) / 10000;
     } else if (typeof usage.cost === 'object' && 'total_cost' in usage.cost && typeof usage.cost.total_cost === 'number') {
       // Perplexity sends cost as an object with total_cost
       metricsUpdate.$cReported = Math.round(usage.cost.total_cost * 100 * 10000) / 10000;
     }
   }
 
+  // [OpenRouter, 2026-09-08] server tools: searches run by OpenRouter (or by the provider on the 'native' engine),
+  // also reported for the legacy 'web' plugin. [OpenRouter, 2026-11-06, hypothesis: derived, the counter is undocumented] Fetches have no counter of their own: tool_calls_executed counts every server tool
+  // call OpenRouter runs, so fetches (failed ones included) are what remains after the searches only when the request carried no
+  // other server tool - the dispatch says so. Fetches a provider runs natively (Anthropic, Claude 5.x) are on no counter (#1283)
+  const ortWebSearches = usage.server_tool_use_details?.web_search_requests;
+  if (ortWebSearches)
+    metricsUpdate.nWebSearch = ortWebSearches;
+  const ortWebFetches = !ortFetchCountable ? 0 : (usage.server_tool_use_details?.tool_calls_executed ?? 0) - (ortWebSearches ?? 0);
+  if (ortWebFetches > 0)
+    metricsUpdate.nWebFetch = ortWebFetches;
+
   return metricsUpdate;
 }
 
 /**
- * If there's an error in the pre-decoded message, push it down to the particle transmitter.
+ * In-band upstream error: unwind to the operation retrier when transient and attempts remain, else queue it as the issue
+ * that fails the generation (the caller ends the read).
+ *
+ * Transient, by HTTP-equivalent status:
+ * [OpenRouter] after the 200, errors arrive as a chunk with a top-level `error` whose numeric `code` mirrors the HTTP status:
+ * 429 rate limited (platform or upstream provider), 502 model down or invalid upstream response. A provider dropping
+ * mid-stream carries code 'server_error'.
+ * Not retried: 503 is "no provider meets your routing requirements" (an outcome of the request, not a blip), 408 timed out
+ * (a retry repeats the wait), and the 4xx family (credits, moderation, bad request).
+ * https://openrouter.ai/docs/api-reference/errors - https://openrouter.ai/docs/api-reference/streaming
+ * [OpenAI and compatible] the named codes ('server_error', 'rate_limit_exceeded', 'resource_unavailable', ...) are the
+ * shared table, with the reasoning on each row and on the retry loops around this parser: openAITransientErrorToHttpStatus.
+ *
+ * @param retryContext only when a whole-operation retry is harmless: nothing has been streamed to the user yet
  */
-function _forwardOpenRouterDataError(parsedData: any, pt: IParticleTransmitter) {
+function _transmitOrRetryUpstreamError(error: _InBandError, pt: IParticleTransmitter, retryContext: ChatGenerateParseContext | undefined): void {
+  const status = typeof error.code === 'number' ? error.code : typeof error.code === 'string' ? Number(error.code) : NaN;
+  const retryHttpStatus: 429 | 500 | 502 | 529 | undefined = status === 429 ? 429 : status === 502 ? 502 : openAITransientErrorToHttpStatus(error);
+  const retryUpstreamCode = typeof error.code === 'string' ? error.code : undefined;
+  if (retryHttpStatus && retryContext?.hasRetriesForHttpStatus(retryHttpStatus, retryUpstreamCode))
+    throw new OperationRetrySignal(safeErrorString(error) || 'unknown.', { causeHttp: retryHttpStatus, causeConn: retryUpstreamCode });
+  pt.addDialectIssue(_inBandErrorFacts(error), openAIUpstreamErrorLogLevel(error));
+}
+
+type _InBandError = { type?: string | null, code?: string | number | null, message?: string | null, param?: string | null, metadata?: unknown };
+
+/**
+ * The issue of an in-band error object. `text`: the vendor's message (none: the record's own sentence). `causeCode`: the
+ * first code-shaped of the string code, the numeric one ([OpenRouter] it mirrors an HTTP status, but the stream was a 200)
+ * and the type, as in the Responses parser. `detail`: [OpenRouter] the upstream provider's own error, unwrapped from
+ * `metadata`; the type when it is not the cause code; a string code that is not a code; the param. With no message, the whole object.
+ */
+function _inBandErrorFacts(error: _InBandError): Pick<ParticleDialectIssue, 'text' | 'causeCode' | 'detail'> {
+  const message = typeof error.message === 'string' ? error.message : '';
+  const stringCode = typeof error.code === 'string' && error.code ? error.code : undefined;
+  const causeCode = aixIssueCodeShaped(stringCode) ?? (typeof error.code === 'number' ? String(error.code) : undefined) ?? aixIssueCodeShaped(error.type);
+  if (!message)
+    return { causeCode, detail: _compactJson(error) };
+  const cause = openRouterErrorMetadataString(error.metadata);
+  const typeLine = error.type && error.type !== causeCode ? `type: ${error.type}` : undefined;
+  const proseCode = stringCode && !aixIssueCodeShaped(stringCode) ? `code: ${stringCode}` : undefined;
+  const detail = [cause, typeLine, proseCode, error.param ? `param: ${error.param}` : undefined].filter(Boolean).join(' - ');
+  return { text: message, causeCode, ...(detail && { detail }) };
+}
+
+function _compactJson(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * If there's an error in the pre-decoded message, push it down to the particle transmitter.
+ * @param retryContext only when a whole-operation retry is harmless: nothing has been streamed to the user yet
+ */
+function _forwardOpenRouterDataError(parsedData: any, pt: IParticleTransmitter, retryContext: ChatGenerateParseContext | undefined) {
 
   // operate on .error
   if (!parsedData || !parsedData.error) return false;
@@ -766,21 +913,8 @@ function _forwardOpenRouterDataError(parsedData: any, pt: IParticleTransmitter) 
     return false;
   }
 
-  // prepare the text message
-  let errorMessage = safeErrorString(error) || 'unknown.';
-
-  // [OpenRouter] we may have a more specific error message inside the 'metadata' field
-  if ('metadata' in error && typeof error.metadata === 'object') {
-    const { metadata } = error;
-    if ('provider_name' in metadata && 'raw' in metadata)
-      errorMessage += ` -- cause: ${safeErrorString(metadata.provider_name)} error: ${safeErrorString(metadata.raw)}`;
-    else
-      errorMessage += ` -- cause: ${safeErrorString(metadata)}`;
-  }
-
-  // Transmit the error as text - note: throw if you want to transmit as 'error'
-  // FIXME: potential point for throwing OperationRetrySignal
-  pt.setDialectTerminatingIssue(errorMessage, IssueSymbols.Generic, openAIUpstreamErrorLogLevel(error));
+  // Transient and retries left: unwind to the operation retrier, else queue the issue
+  _transmitOrRetryUpstreamError(error, pt, retryContext);
   return true;
 }
 

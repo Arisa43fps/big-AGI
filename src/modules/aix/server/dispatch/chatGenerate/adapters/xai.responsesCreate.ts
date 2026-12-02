@@ -4,7 +4,7 @@ import type { AixAPI_Model, AixAPIChatGenerate_Request, AixMessages_ChatMessage,
 import { XAIWire_API_Responses, XAIWire_Responses_Tools } from '../../wiretypes/xai.wiretypes';
 
 import { aixDocPart_to_OpenAITextContent, aixMetaRef_to_OpenAIText, aixTexts_to_OpenAIInstructionText } from './openai.chatCompletions';
-import { aixSpillShallFlush, aixSpillSystemToUser, approxDocPart_To_String } from './adapters.common';
+import { aixSpillShallFlush, aixSpillSystemToUser, approxDocPart_To_String, approxMediaUrlPart_To_String } from './adapters.common';
 
 
 // configuration
@@ -95,6 +95,8 @@ export function aixToXAIResponses(
   }
 
   // Reasoning
+  // - grok-4.7:                  low/medium/high/xhigh (always-on reasoning, 'none' rejected; vendor default high)
+  // - grok-4.6:                  low/medium/high/xhigh (always-on reasoning, 'none' rejected; vendor default high)
   // - grok-4.5:                  low/medium/high/xhigh (always-on reasoning, 'none' rejected)
   // - grok-4.3:                  none/low(default)/medium/high
   // - grok-4.20-multi-agent:     low/medium/high/xhigh (4 vs 16 agents)
@@ -267,6 +269,14 @@ function _toXAIResponsesInput(
               });
               break;
 
+            case 'media_url':
+              // URL-referenced video: no native lowering - honest text degradation
+              getUserMessage().content.push({
+                type: 'input_text',
+                text: approxMediaUrlPart_To_String(part),
+              });
+              break;
+
             case 'meta_in_reference_to':
               getUserMessage().content.push({
                 type: 'input_text',
@@ -291,7 +301,7 @@ function _toXAIResponsesInput(
           const mPt = part.pt;
           switch (mPt) {
             case 'text':
-              getModelMessage().content.push({
+              (getModelMessage().content ??= []).push({
                 type: 'output_text',
                 text: part.text,
               });

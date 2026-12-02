@@ -55,6 +55,7 @@ Only respond with the short title and nothing else.
 ${historyLines.join('\n')}
 \`\`\``,
       'chat-ai-title', conversationId,
+      { llmResponseHint: 'short' },
     );
 
     // parse title
@@ -69,6 +70,10 @@ ${historyLines.join('\n')}
       setAutoTitle(conversationId, title);
       return true;
     }
+
+    // no title: clear the '✏️...' placeholder set above, or it stays as the conversation name forever
+    if (forceReplace)
+      setAutoTitle(conversationId, '');
 
   } catch (error: any) {
     // not critical at all

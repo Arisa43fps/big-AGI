@@ -1,7 +1,7 @@
 import * as React from 'react';
 
 import type { SxProps, VariantProp } from '@mui/joy/styles/types';
-import { Accordion, AccordionDetails, AccordionGroup, AccordionSummary, accordionSummaryClasses, Box } from '@mui/joy';
+import { Accordion, AccordionDetails, AccordionGroup, AccordionSummary } from '@mui/joy';
 import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown';
 
 
@@ -11,7 +11,7 @@ export function ExpanderAccordion(props: {
   expandedVariant?: VariantProp,
   startCollapsed?: boolean,
   sx?: SxProps,
-  children?: React.JSX.Element
+  children?: React.ReactNode,
 }) {
 
   // state
@@ -34,19 +34,12 @@ export function ExpanderAccordion(props: {
               },
             },
           }}
-          sx={{
-            [`&.${accordionSummaryClasses.indicator}[aria-expanded='true']`]: {
-              transform: 'rotate(-180deg)',
-            },
-          }}
         >
           {props.icon} {props.title}
         </AccordionSummary>
 
-        <AccordionDetails variant={props.expandedVariant}>
-          <Box sx={{ display: 'grid' }}>
-            {expanded && props.children}
-          </Box>
+        <AccordionDetails variant={props.expandedVariant} slotProps={{ content: { sx: { p: 0, display: 'grid' } } }}>
+          {expanded && props.children}
         </AccordionDetails>
 
       </Accordion>

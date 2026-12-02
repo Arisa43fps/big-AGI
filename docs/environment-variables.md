@@ -39,16 +39,17 @@ GEMINI_API_KEY=
 GROQ_API_KEY=
 LOCALAI_API_HOST=
 LOCALAI_API_KEY=
+METAAI_API_KEY=
+METAAI_API_HOST=
 MISTRAL_API_KEY=
 MOONSHOT_API_KEY=
+NVIDIANIM_API_KEY=
+NVIDIANIM_API_HOST=
 OLLAMA_API_HOST=
 OPENROUTER_API_KEY=
 PERPLEXITY_API_KEY=
 TOGETHERAI_API_KEY=
 XAI_API_KEY=
-
-# Model Observability: Helicone
-HELICONE_API_KEY=
 
 # Browse
 PUPPETEER_WSS_ENDPOINT=
@@ -62,12 +63,13 @@ ELEVENLABS_API_KEY=
 ELEVENLABS_API_HOST=
 ELEVENLABS_VOICE_ID=
 
-# Backend HTTP Basic Authentication (see `deploy-authentication.md` for turning on authentication)
+# Backend HTTP Basic Authentication (the middleware to add to your build: https://big-agi.com/docs/self-host-configuration#basic-auth-in-the-app)
 HTTP_BASIC_AUTH_USERNAME=
 HTTP_BASIC_AUTH_PASSWORD=
 
 
 # Frontend variables 
+NEXT_PUBLIC_BIG_AGI_REMOTE_FEEDS=
 NEXT_PUBLIC_MOTD=
 NEXT_PUBLIC_GA4_MEASUREMENT_ID=
 NEXT_PUBLIC_GOOGLE_DRIVE_CLIENT_ID=
@@ -94,7 +96,7 @@ requiring the user to enter an API key
 | Variable                    | Description                                                                                                    | Required                                                          |
 |-----------------------------|----------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------|
 | `OPENAI_API_KEY`            | API key for OpenAI                                                                                             | Recommended                                                       |
-| `OPENAI_API_HOST`           | Changes the backend host for the OpenAI vendor, to enable platforms such as Helicone and CloudFlare AI Gateway | Optional                                                          |
+| `OPENAI_API_HOST`           | Changes the backend host for the OpenAI vendor, to enable platforms such as CloudFlare AI Gateway              | Optional                                                          |
 | `OPENAI_API_ORG_ID`         | Sets the "OpenAI-Organization" header field to support organization users                                      | Optional                                                          |
 | `ALIBABA_API_HOST`          | The Alibaba AI OpenAI-compatible endpoint                                                                      | Optional                                                          |
 | `ALIBABA_API_KEY`           | The API key for Alibaba AI                                                                                     | Optional                                                          |
@@ -106,34 +108,26 @@ requiring the user to enter an API key
 | `ANTHROPIC_API_KEY`         | The API key for Anthropic                                                                                      | Optional                                                          |
 | `ANTHROPIC_API_HOST`        | Changes the backend host for the Anthropic vendor, for proxies or custom endpoints                             | Optional                                                          |
 | `BEDROCK_BEARER_TOKEN`      | Bedrock long-term API key (`ABSK...`). Takes priority over IAM credentials. Short-term keys only work for runtime, not model listing | Optional                                                          |
-| `BEDROCK_ACCESS_KEY_ID`     | AWS IAM Access Key ID for Bedrock (Claude models via AWS)                                                      | Optional, but if set `BEDROCK_SECRET_ACCESS_KEY` must also be set  |
-| `BEDROCK_SECRET_ACCESS_KEY` | AWS IAM Secret Access Key for Bedrock                                                                          | Optional, but if set `BEDROCK_ACCESS_KEY_ID` must also be set      |
-| `BEDROCK_SESSION_TOKEN`     | AWS Session Token for temporary/STS credentials                                                                | Optional                                                          |
+| `BEDROCK_ACCESS_KEY_ID`     | AWS IAM access key ID of an identity allowed to call Bedrock: `AKIA...` (long-term) or `ASIA...` (temporary)  | Optional, but if set `BEDROCK_SECRET_ACCESS_KEY` must also be set  |
+| `BEDROCK_SECRET_ACCESS_KEY` | AWS IAM secret access key, the pair of `BEDROCK_ACCESS_KEY_ID`                                                 | Optional, but if set `BEDROCK_ACCESS_KEY_ID` must also be set      |
+| `BEDROCK_SESSION_TOKEN`     | Only with temporary credentials (`ASIA...`), from the same set as the key pair: `aws sts get-session-token`, `aws sts assume-role`, or `aws configure export-credentials` after `aws sso login`. Expires within hours | Optional, ignored without the key pair                            |
 | `BEDROCK_REGION`            | AWS region for Bedrock (e.g., `us-east-1`, `us-west-2`, `eu-west-1`)                                          | Optional, defaults to `us-east-1`                                 |
 | `DEEPSEEK_API_KEY`          | The API key for Deepseek AI                                                                                    | Optional                                                          |
 | `GEMINI_API_KEY`            | The API key for Google AI's Gemini                                                                             | Optional                                                          |
 | `GROQ_API_KEY`              | The API key for Groq Cloud                                                                                     | Optional                                                          |
 | `LOCALAI_API_HOST`          | Sets the URL of the LocalAI server, or defaults to http://127.0.0.1:8080                                       | Optional                                                          |
 | `LOCALAI_API_KEY`           | The (Optional) API key for LocalAI                                                                             | Optional                                                          |
+| `METAAI_API_KEY`            | The API key for Meta AI (dev.meta.ai)                                                                          | Optional                                                          |
+| `METAAI_API_HOST`           | Changes the Meta AI host, defaults to https://api.meta.ai                                                      | Optional                                                          |
 | `MISTRAL_API_KEY`           | The API key for Mistral                                                                                        | Optional                                                          |
 | `MOONSHOT_API_KEY`          | The API key for Moonshot AI                                                                                    | Optional                                                          |
+| `NVIDIANIM_API_KEY`         | The API key ('nvapi-...') for NVIDIA NIM (build.nvidia.com)                                                    | Optional                                                          |
+| `NVIDIANIM_API_HOST`        | Changes the NVIDIA NIM host, e.g. to a self-hosted NIM/vLLM endpoint                                           | Optional                                                          |
 | `OLLAMA_API_HOST`           | Changes the backend host for the Ollama vendor. See [config-local-ollama.md](config-local-ollama.md)           |                                                                   |
 | `OPENROUTER_API_KEY`        | The API key for OpenRouter                                                                                     | Optional                                                          |
 | `PERPLEXITY_API_KEY`        | The API key for Perplexity                                                                                     | Optional                                                          |
 | `TOGETHERAI_API_KEY`        | The API key for Together AI                                                                                    | Optional                                                          |
 | `XAI_API_KEY`               | The API key for xAI                                                                                            | Optional                                                          |
-
-### LLM Observability: Helicone
-
-Helicone provides observability to your LLM calls. It is a paid service, with a generous free tier.
-It is currently supported for:
-
-- **Anthropic**: by setting the Helicone API key, Helicone is automatically activated
-- **OpenAI**: you also need to set `OPENAI_API_HOST` to `oai.hconeai.com`, to enable routing
-
-| Variable           | Description              |
-|--------------------|--------------------------|
-| `HELICONE_API_KEY` | The API key for Helicone |
 
 ### Features
 
@@ -152,7 +146,7 @@ Enable the app to Talk, Draw, and Google things up.
 | **Browse**                 |                                                                                                                         |
 | `PUPPETEER_WSS_ENDPOINT`   | Puppeteer WebSocket endpoint - used for browsing (pade downloadeing), etc.                                              |
 | **Backend**                |                                                                                                                         |
-| `HTTP_BASIC_AUTH_USERNAME` | See the [Authentication](deploy-authentication.md) guide. Username for HTTP Basic Authentication.                       |
+| `HTTP_BASIC_AUTH_USERNAME` | Username for HTTP Basic Authentication - the middleware to add to your build is on the website: [Keys and access control](https://big-agi.com/docs/self-host-configuration#keys-and-access-control) |
 | `HTTP_BASIC_AUTH_PASSWORD` | Password for HTTP Basic Authentication.                                                                                 |
 
 ### Frontend Variables
@@ -161,6 +155,7 @@ The value of these variables are passed to the frontend (Web UI) - make sure the
 
 | Variable                          | Description                                                                                                                                                                                                                                     |
 |:----------------------------------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `NEXT_PUBLIC_BIG_AGI_REMOTE_FEEDS` | `off` at build time stops every request the app makes to big-agi.com on its own: What's New is hidden and Documentation opens in a browser tab. Default: on (prebuilt Docker images included) |
 | `NEXT_PUBLIC_DEBUG_BREAKS`        | (optional, development) When set to 'true', enables automatic debugger breaks on DEV/error/critical logs in development builds                                                                                                                  |
 | `NEXT_PUBLIC_MOTD`                | Message of the Day - displays a dismissible banner at the top of the app (see [customizations](customizations.md) for the template variables). Example: 🔔 Welcome to our deployment! Version {{app_build_pkgver}} built on {{app_build_time}}. |
 | `NEXT_PUBLIC_GA4_MEASUREMENT_ID`  | (optional) The measurement ID for Google Analytics 4. (see [deploy-analytics](deploy-analytics.md))                                                                                                                                             |

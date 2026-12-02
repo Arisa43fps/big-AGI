@@ -19,12 +19,13 @@ export const Release = {
     BACKEND_REVALIDATE_INTERVAL: 6 * 60 * 60 * 1000, // 6 hours
     // DISABLE_PRECISE_TOKENIZER: false, // future optimization: disables the correct tokenizer fully or over a certain input size (e.g. 1k)
     LIGHTER_ANIMATIONS: false, // optimization: disables some animations for performance
+    ERROR_REPORTING: true, // default: true - client errors, caught and uncaught, are reported where PostHog is configured; false sends none, analytics events still flow
   },
 
   // this is here to trigger revalidation of data, e.g. models refresh
   Monotonics: {
-    Aix: 86,
-    NewsVersion: 205,
+    Aix: 92,
+    NewsVersion: 213,
   },
 
   // Frontend: pretty features
@@ -54,6 +55,7 @@ export const Release = {
   }),
 
   IsNodeDevBuild: process.env.NODE_ENV === 'development' as const,
+  // IsAutomation: see instead Is.Automated in pawUtils.ts
 
 } as const;
 
@@ -65,8 +67,8 @@ export const BaseProduct = {
   TermsOfService: 'https://big-agi.com/terms',
   // ecosystem
   DocsBaseSite: 'https://big-agi.com/docs',
+  NewsSite: 'https://big-agi.com/changes',
   OpenSupportDiscord: 'https://discord.gg/MkH4qj2Jp9',
   OpenSourceRepo: 'https://github.com/enricoros/big-agi',
-  ReleaseNotes: '',
   SupportForm: (_userId?: string) => 'https://github.com/enricoros/big-AGI/issues/new?template=ai-triage.yml',
 } as const;

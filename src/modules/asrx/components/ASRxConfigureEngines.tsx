@@ -10,17 +10,18 @@
 
 import * as React from 'react';
 
-import { Box, IconButton, ListItemDecorator, MenuItem, Option, Select, Typography } from '@mui/joy';
+import { Box, Divider, IconButton, ListItemDecorator, MenuItem, Option, Select, Typography } from '@mui/joy';
 // import AutoModeIcon from '@mui/icons-material/AutoMode';
-import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import GraphicEqRoundedIcon from '@mui/icons-material/GraphicEqRounded';
 import KeyIcon from '@mui/icons-material/Key';
 import LinkIcon from '@mui/icons-material/Link';
 
 import { ButtonServiceAdd } from '~/common/components/ButtonServiceAdd';
 import { CloseablePopup } from '~/common/components/CloseablePopup';
-import { ConfirmationModal } from '~/common/components/modals/ConfirmationModal';
+import { ConfirmIconButton } from '~/common/components/ConfirmIconButton';
 import { FormLabelStart } from '~/common/components/forms/FormLabelStart';
+import { AssemblyAIIcon } from '~/common/components/icons/vendors/AssemblyAIIcon';
+import { GeminiIcon } from '~/common/components/icons/vendors/GeminiIcon';
 import { OpenAIIcon } from '~/common/components/icons/vendors/OpenAIIcon';
 import { TooltipOutlined } from '~/common/components/TooltipOutlined';
 import { themeZIndexOverMobileDrawer } from '~/common/app.theme';
@@ -28,17 +29,29 @@ import { themeZIndexOverMobileDrawer } from '~/common/app.theme';
 import type { DASRxEngineAny, DASRxVendorType } from '../asrx.types';
 import { ASRxConfigureEngineFull } from './ASRxConfigureEngineFull';
 import { asrxAreCredentialsValid, useASRxEngines, useASRxGlobalEngine, useASRxStore } from '../store-module-asrx';
+import { PhVoice } from '~/common/components/icons/phosphor/PhVoice';
+import { PhRamble } from '~/common/components/icons/phosphor/PhRamble';
 
 
 const VENDOR_INFO: { [key in DASRxVendorType]: { label: string; description: string; icon: React.ElementType } } = {
+  assemblyai: {
+    label: 'AssemblyAI',
+    description: 'Sync / Dictation / Pre-recorded',
+    icon: AssemblyAIIcon,
+  },
   deepgram: {
     label: 'Deepgram',
     description: 'Specialized ASR, fast',
     icon: GraphicEqRoundedIcon,
   },
+  gemini: {
+    label: 'Gemini',
+    description: 'Gemini 3.5 Transcribe',
+    icon: GeminiIcon,
+  },
   openai: {
     label: 'OpenAI',
-    description: 'Whisper / GPT-4o transcribe',
+    description: 'GPT Transcribe / Whisper',
     icon: OpenAIIcon,
   },
 } as const;
@@ -126,7 +139,6 @@ function _sourceIcon(engine: DASRxEngineAny): React.ElementType | null {
 export function ASRxConfigureEngines(props: { isMobile: boolean }) {
 
   // state
-  const [confirmDeleteEngine, setConfirmDeleteEngine] = React.useState<DASRxEngineAny | null>(null);
   const [addMenuAnchor, setAddMenuAnchor] = React.useState<HTMLElement | null>(null);
 
   // external state - module
@@ -171,28 +183,15 @@ export function ASRxConfigureEngines(props: { isMobile: boolean }) {
       useASRxStore.getState().updateEngine(activeEngineId, updates);
   }, [activeEngineId]);
 
-  const handleDeleteActive = React.useCallback((event: React.MouseEvent) => {
+  const handleDeleteActive = React.useCallback(() => {
     if (!activeEngine || activeEngine.isAutoDetected || activeEngine.isAutoLinked) return;
-
-    // shift+click skips confirmation
-    if (event.shiftKey)
-      return useASRxStore.getState().deleteEngine(activeEngine.engineId);
-
-    setConfirmDeleteEngine(activeEngine);
+    useASRxStore.getState().deleteEngine(activeEngine.engineId);
   }, [activeEngine]);
-
-  const handleConfirmDelete = React.useCallback(() => {
-    if (!confirmDeleteEngine) return;
-    useASRxStore.getState().deleteEngine(confirmDeleteEngine.engineId);
-    setConfirmDeleteEngine(null);
-  }, [confirmDeleteEngine]);
-
-  const handleCancelDelete = React.useCallback(() => {
-    setConfirmDeleteEngine(null);
-  }, []);
 
 
   return <>
+
+    <Divider inset='context' sx={{ mt: 0.5, mb: 1 }}><PhRamble sx={{ fontSize: 'lg', mr: 1, color: 'text.tertiary' }} />Speech Transcription</Divider>
 
     {/* Row: "Active Engine" label  +  Select + Add dropdown */}
     <Box sx={_styles.row}>
@@ -215,17 +214,9 @@ export function ASRxConfigureEngines(props: { isMobile: boolean }) {
 
       <Box sx={_styles.selectGroup}>
 
-        {/* Delete - only shown for manually-added engines */}
+        {/* Delete - only shown for manually-added engines; keyed so switching engines disarms it */}
         {activeEngine && !activeEngine.isAutoLinked && !activeEngine.isAutoDetected && (
-          <TooltipOutlined title={`Remove ${activeEngine.label}`}>
-            <IconButton
-              variant='plain'
-              color='neutral'
-              onClick={handleDeleteActive}
-            >
-              <DeleteOutlineIcon />
-            </IconButton>
-          </TooltipOutlined>
+          <ConfirmIconButton key={activeEngine.engineId} tooltip={`Remove ${activeEngine.label}`} onConfirm={handleDeleteActive} />
         )}
 
         <Select
@@ -333,19 +324,6 @@ export function ASRxConfigureEngines(props: { isMobile: boolean }) {
     {/*    No services configured.*/}
     {/*  </Typography>*/}
     {/*)}*/}
-
-    {/* Delete confirmation */}
-    {!!confirmDeleteEngine && (
-      <ConfirmationModal
-        open
-        onClose={handleCancelDelete}
-        onPositive={handleConfirmDelete}
-        lowStakes
-        noTitleBar
-        confirmationText={<>Remove <strong>{confirmDeleteEngine.label}</strong>? This cannot be undone.</>}
-        positiveActionText='Remove'
-      />
-    )}
 
   </>;
 }

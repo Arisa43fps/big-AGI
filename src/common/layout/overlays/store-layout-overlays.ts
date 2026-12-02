@@ -25,6 +25,9 @@ export type GlobalOverlayId = // string - disabled so we keep an orderliness
   | 'chat-message-delete-confirmation'
   | 'chat-message-delete-aux'
   | 'chat-message-delete-hosted-resource'
+  | 'chat-message-delete-block'
+  | 'chat-message-edit-discard'
+  | 'chat-message-edit-overwrite'
   | 'chat-message-auto-embed-notice'
   | 'chat-message-inline-aux'
   | 'livefile-overwrite'
@@ -113,7 +116,6 @@ export const useLayoutOverlaysStore = create<OverlayState & OverlayActions>((set
 
       const overlay = state.overlays.find(o => o.id === id);
       if (!overlay) return state; // This shouldn't happen due to the check above, but TypeScript doesn't know that
-      console.log('reordering');
       return {
         overlays: [
           ...state.overlays.filter(o => o !== overlay),

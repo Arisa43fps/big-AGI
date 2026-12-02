@@ -56,9 +56,7 @@ export const llmOllamaRouter = createTRPCRouter({
     .output(ListModelsResponse_schema)
     .query(async ({ ctx, input, signal }) => {
 
-      const models = await listModelsRunDispatch(input.access, signal);
-
-      return { models };
+      return await listModelsRunDispatch(input.access, signal);
     }),
 
 
@@ -66,7 +64,7 @@ export const llmOllamaRouter = createTRPCRouter({
   adminListPullable: edgeProcedure
     .input(accessOnlySchema)
     .output(listPullableOutputSchema)
-    .query(async ({}) => {
+    .query(async (/*{ ctx, input } unused */) => {
       return {
         pullableModels: Object.entries(OLLAMA_BASE_MODELS).map(([model_id, model]) => ({
           id: model_id,

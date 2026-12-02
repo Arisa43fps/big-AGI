@@ -20,8 +20,11 @@ import { GeminiIcon } from '~/common/components/icons/vendors/GeminiIcon';
 import { GroqIcon } from '~/common/components/icons/vendors/GroqIcon';
 import { LMStudioIcon } from '~/common/components/icons/vendors/LMStudioIcon';
 import { LocalAIIcon } from '~/common/components/icons/vendors/LocalAIIcon';
+import { MetaAIIcon } from '~/common/components/icons/vendors/MetaAIIcon';
 import { MistralIcon } from '~/common/components/icons/vendors/MistralIcon';
+import { ModularIcon } from '~/common/components/icons/vendors/ModularIcon';
 import { MoonshotIcon } from '~/common/components/icons/vendors/MoonshotIcon';
+import { NvidiaIcon } from '~/common/components/icons/vendors/NvidiaIcon';
 import { OllamaIcon } from '~/common/components/icons/vendors/OllamaIcon';
 import { OpenAIIcon } from '~/common/components/icons/vendors/OpenAIIcon';
 import { OpenRouterIcon } from '~/common/components/icons/vendors/OpenRouterIcon';
@@ -49,8 +52,11 @@ const vendorIcons: Record<ModelVendorId, React.FunctionComponent<SvgIconProps>> 
   groq: GroqIcon,
   lmstudio: LMStudioIcon,
   localai: LocalAIIcon,
+  metaai: MetaAIIcon,
   mistral: MistralIcon,
+  modular: ModularIcon,
   moonshot: MoonshotIcon,
+  nvidianim: NvidiaIcon,
   ollama: OllamaIcon,
   openai: OpenAIIcon,
   openrouter: OpenRouterIcon,

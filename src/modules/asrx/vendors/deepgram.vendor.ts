@@ -12,8 +12,9 @@ export const ASRxVendorDeepgram: IASRxVendor<'deepgram'> = {
   autoFromLlmVendorIds: undefined,
 
   capabilities: {
-    languageDetection: true,
     diarization: true,
+    languageDetection: true,
+    topicDetection: true,
     interimResults: true,   // available via WebSocket realtime (future)
     wordTimestamps: true,
   },
@@ -25,7 +26,7 @@ export const ASRxVendorDeepgram: IASRxVendor<'deepgram'> = {
 
   getDefaultProfile: () => ({
     dialect: 'deepgram',
-    asrModel: ASRX_DEFAULTS.DEEPGRAM_MODEL,
+    // no asrModel: Auto
     language: ASRX_DEFAULTS.DEEPGRAM_LANGUAGE,
     smartFormat: true,
   }),

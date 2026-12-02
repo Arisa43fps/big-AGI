@@ -6,7 +6,7 @@ import { ModelVendorOpenAI } from '../openai/openai.vendor';
 
 interface DPerpexityServiceSettings {
   perplexityKey: string;
-  csf?: boolean;
+  csf?: boolean; // stored by earlier versions, not read while Direct Connection is not offered (see below)
 }
 
 export const ModelVendorPerplexity: IModelVendor<DPerpexityServiceSettings, OpenAIAccessSchema> = {
@@ -18,8 +18,10 @@ export const ModelVendorPerplexity: IModelVendor<DPerpexityServiceSettings, Open
   instanceLimit: 1,
   hasServerConfigKey: 'hasLlmPerplexity',
 
-  /// client-side-fetch ///
-  csfAvailable: _csfPerplexityAvailable,
+  // NOTE: no `csfAvailable` - api.perplexity.ai sends CORS headers on the preflight and on its errors, but not on a
+  // successful response, so the browser cannot read an answer: server-only until
+  // the csf-cors-checker job (tools/jobs/) reports it open again
+  csfOffReason: () => 'Perplexity does not allow it',
 
   // functions
   initializeSetup: () => ({
@@ -30,18 +32,13 @@ export const ModelVendorPerplexity: IModelVendor<DPerpexityServiceSettings, Open
   },
   getTransportAccess: (partialSetup) => ({
     dialect: 'perplexity',
-    clientSideFetch: _csfPerplexityAvailable(partialSetup) && !!partialSetup?.csf,
+    clientSideFetch: false, // server-only (no CSF)
     oaiKey: partialSetup?.perplexityKey || '',
     oaiOrg: '',
     oaiHost: '',
-    heliKey: '',
   }),
 
   // OpenAI transport ('perplexity' dialect in 'access')
   rpcUpdateModelsOrThrow: ModelVendorOpenAI.rpcUpdateModelsOrThrow,
 
 };
-
-function _csfPerplexityAvailable(s?: Partial<DPerpexityServiceSettings>) {
-  return !!s?.perplexityKey;
-}

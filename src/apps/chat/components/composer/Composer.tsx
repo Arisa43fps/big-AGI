@@ -15,8 +15,9 @@ import { useChatAutoSuggestAttachmentPrompts, useChatMicTimeoutMsValue } from '.
 import { useAgiAttachmentPrompts } from '~/modules/aifn/agiattachmentprompts/useAgiAttachmentPrompts';
 import { useBrowseCapability } from '~/modules/browse/store-module-browsing';
 
-import { DLLM, getLLMContextTokens, LLM_IF_OAI_Vision } from '~/common/stores/llms/llms.types';
-import { llmChatPricing_adjusted } from '~/common/stores/llms/llms.pricing';
+import type { DComposerPendingPart } from '~/common/chat-overlay/store-perchat-composer_slice';
+import { getLLMContextTokens, LLM_IF_OAI_Vision } from '~/common/stores/llms/llms.types';
+import { llmChatPricing_multipliedFromParams } from '~/common/stores/llms/llms.pricing';
 import { AudioGenerator } from '~/common/util/audio/AudioGenerator';
 import { AudioPlayer } from '~/common/util/audio/AudioPlayer';
 import { ButtonAttachFilesMemo, openFileForAttaching } from '~/common/components/ButtonAttachFiles';
@@ -31,10 +32,11 @@ import { animationEnterBelow } from '~/common/util/animUtils';
 import { browserSpeechRecognitionCapability, PLACEHOLDER_INTERIM_TRANSCRIPT, SpeechResult, useSpeechRecognition } from '~/common/components/speechrecognition/useSpeechRecognition';
 import { DConversationId } from '~/common/stores/chat/chat.conversation';
 import { copyToClipboard, supportsClipboardRead } from '~/common/util/clipboardUtils';
-import { createTextContentFragment, DMessageAttachmentFragment, DMessageContentFragment, duplicateDMessageFragments } from '~/common/stores/chat/chat.fragments';
+import { createHostedResourceContentFragment, createTextContentFragment, DMessageAttachmentFragment, DMessageContentFragment, duplicateDMessageFragments } from '~/common/stores/chat/chat.fragments';
 import { glueForMessageTokens, marshallWrapDocFragments } from '~/common/stores/chat/chat.tokens';
 import { isValidConversation, useChatStore } from '~/common/stores/chat/store-chats';
-import { getModelParameterValueWithFallback } from '~/common/stores/llms/llms.parameters';
+import { orderedUserFragments } from '~/common/stores/chat/chat.fragment-order';
+import { getAllModelParameterValues } from '~/common/stores/llms/llms.parameters';
 import { launchAppCall, removeQueryParam, useRouterQuery } from '~/common/app.routes';
 import { lineHeightTextareaMd, themeBgAppChatComposer } from '~/common/app.theme';
 import { optimaOpenPreferences } from '~/common/layout/optima/useOptima';
@@ -43,6 +45,8 @@ import { supportsScreenCapture } from '~/common/util/screenCaptureUtils';
 import { useAttachHandler_CameraOpen, useAttachHandler_Files, useAttachHandler_PasteIntercept, useAttachHandler_ScreenCapture, useAttachHandler_UrlWebLinks } from '~/common/attachment-drafts/attachment-sources/useAttachmentSourceHandlers';
 import { useChatComposerOverlayStore } from '~/common/chat-overlay/store-perchat_vanilla';
 import { useComposerStartupText, useLogicSherpaStore } from '~/common/logic/store-logic-sherpa';
+import { useLLM } from '~/common/stores/llms/llms.hooks';
+import { useModelDomain } from '~/common/stores/llms/hooks/useModelDomain';
 import { useOverlayComponents } from '~/common/layout/overlays/useOverlayComponents';
 import { getUIEnterIsNewline, useUICounter, useUIPreferencesStore } from '~/common/stores/store-ui';
 import { useUXLabsStore } from '~/common/stores/store-ux-labs';
@@ -53,13 +57,15 @@ import { providerCommands } from './actile/providerCommands';
 import { providerStarredMessages, StarredMessageItem } from './actile/providerStarredMessage';
 import { useActileManager } from './actile/useActileManager';
 
-import type { AttachmentDraftId, AttachmentDraftsAction } from '~/common/attachment-drafts/attachment.types';
+import { AttachmentDraftId, attachmentDraftIsBusy, AttachmentDraftsAction } from '~/common/attachment-drafts/attachment.types';
+import { AttachmentInputEnhancersOptions, attachmentEnhancersPlaceholderHints } from '~/common/attachment-drafts/attachment.enhancers';
 import { AttachmentSourcesMemo } from '~/common/attachment-drafts/attachment-sources/AttachmentSources';
 import { useAttachmentDrafts } from '~/common/attachment-drafts/useAttachmentDrafts';
-import { useAttachmentDraftsEnrichment } from '~/common/attachment-drafts/llm-enrichment/useAttachmentDraftsEnrichment';
+import { useLLMImageInputPolicy } from '~/common/attachment-drafts/llm-enrichment/useLLMImageInputPolicy';
 import { useGoogleDrivePicker } from '~/common/attachment-drafts/attachment-sources/useGoogleDrivePicker';
 
 import type { ChatExecuteMode } from '../../execute-mode/execute-mode.types';
+import { getUserMessageFragmentPlacement } from '../../store-app-chat';
 import { chatExecuteModeCanAttach, useChatExecuteMode } from '../../execute-mode/useChatExecuteMode';
 
 import { ButtonBeamMemo } from './buttons/ButtonBeam';
@@ -69,7 +75,10 @@ import { ButtonMicContinuationMemo } from './buttons/ButtonMicContinuation';
 import { ButtonMicMemo } from './buttons/ButtonMic';
 import { ButtonMultiChatMemo } from './buttons/ButtonMultiChat';
 import { ButtonOptionsDraw } from './buttons/ButtonOptionsDraw';
+import { COMPOSER_INPUT_ENHANCERS } from './composer.input-enhancers';
+import { useComposerEnhancerHint } from './useComposerEnhancerHint';
 import { ComposerAttachmentDraftsList } from './llmattachments/ComposerAttachmentDraftsList';
+import { InReferenceToBubble } from '../message/in-reference-to/InReferenceToBubble';
 import { ComposerTextAreaActions } from './textarea/ComposerTextAreaActions';
 import { ComposerTextAreaDrawActions } from './textarea/ComposerTextAreaDrawActions';
 import { StatusBarMemo } from '../StatusBar';
@@ -96,17 +105,20 @@ const minimizedSx: SxProps = {
 
 
 /**
+ * Memoized: AppChat passes primitives, refs, constant sx and stable handlers, so its renders skip the Composer.
+ */
+export const ComposerMemo = React.memo(Composer);
+
+/**
  * A React component for composing messages, with attachments and different modes.
  */
-export function Composer(props: {
+function Composer(props: {
   isMobile: boolean;
-  chatLLM: DLLM | null;
   composerTextAreaRef: React.RefObject<HTMLTextAreaElement>;
   targetConversationId: DConversationId | null;
   capabilityHasT2I: boolean;
   capabilityHasT2IEdit: boolean;
   isMulticast: boolean | null;
-  isDeveloperMode: boolean;
   onAction: (conversationId: DConversationId, chatExecuteMode: ChatExecuteMode, fragments: (DMessageContentFragment | DMessageAttachmentFragment)[], metadata?: DMessageMetadata) => boolean;
   onConversationBeamEdit: (conversationId: DConversationId, editMessageId?: DMessageId) => Promise<void>;
   onConversationsImportFromFiles: (files: File[]) => Promise<void>;
@@ -153,6 +165,9 @@ export function Composer(props: {
       abortConversationTemp: state.abortConversationTemp,
     };
   }));
+  const isDeveloperMode = systemPurposeId === 'Developer';
+  const { domainModelId: chatLLMId } = useModelDomain('primaryChat');
+  const chatLLM = useLLM(chatLLMId) ?? null;
 
   // external overlay state (extra conversationId-dependent state)
   const conversationOverlayStore = props.targetConversationId
@@ -163,9 +178,12 @@ export function Composer(props: {
   const allowInReferenceTo = chatExecuteMode === 'generate-content';
   const inReferenceTo = useChatComposerOverlayStore(conversationOverlayStore, store => allowInReferenceTo ? store.inReferenceTo : null);
 
+  // composer-overlay: parts added by input enhancers (e.g. pasted video URLs, outside the attachment pipeline)
+  const pendingParts = useChatComposerOverlayStore(conversationOverlayStore, store => store.pendingParts.length ? store.pendingParts : null);
+
   // LLM-derived
-  const noLLM = !props.chatLLM;
-  const chatLLMSupportsImages = !!props.chatLLM?.interfaces?.includes(LLM_IF_OAI_Vision);
+  const noLLM = !chatLLM;
+  const chatLLMSupportsImages = !!chatLLM?.interfaces?.includes(LLM_IF_OAI_Vision);
 
   // don't load URLs if the user is typing a command or there's no capability
   const browseCapability = useBrowseCapability();
@@ -189,14 +207,27 @@ export function Composer(props: {
 
   // attachments-overlay: comes from the attachments slice of the conversation overlay
   const showChatAttachments = chatExecuteModeCanAttach(chatExecuteMode, props.capabilityHasT2IEdit);
+
+  // input enhancers: intercept recognized pasted text into pending parts - off in image-only modes
+  const addPendingPart = React.useCallback((part: DComposerPendingPart) => {
+    conversationOverlayStore?.getState().addPendingPart(part);
+  }, [conversationOverlayStore]);
+  const { enhancerHintItem, onEnhancerDisabledMatch, clearEnhancerHint } = useComposerEnhancerHint(conversationOverlayStore, setComposeText, props.targetConversationId);
+  const enhancersOff = !chatLLM || showChatAttachments === 'only-images';
+  const enhancersOptions = React.useMemo((): AttachmentInputEnhancersOptions | undefined => {
+    if (enhancersOff || !chatLLM) return undefined;
+    return { enhancers: COMPOSER_INPUT_ENHANCERS, enhancerLLM: chatLLM, onEnhancerAddPendingPart: addPendingPart, onEnhancerDisabledMatch };
+  }, [enhancersOff, chatLLM, addPendingPart, onEnhancerDisabledMatch]);
+
   const {
     /* items */ attachmentDrafts,
     /* append */ attachAppendClipboardItems, attachAppendCloudFile, attachAppendDataTransfer, attachAppendEgoFragments, attachAppendFile, attachAppendUrl,
     /* take */ attachmentsRemoveAll, attachmentsTakeAllFragments, attachmentsTakeFragmentsByType,
-  } = useAttachmentDrafts(conversationOverlayStore, enableLoadURLsInComposer, chatLLMSupportsImages, handleFilterAGIFile, showChatAttachments === 'only-images');
+  } = useAttachmentDrafts(conversationOverlayStore, enableLoadURLsInComposer, chatLLMSupportsImages, handleFilterAGIFile, showChatAttachments === 'only-images', enhancersOptions);
 
   // attachments derived state
-  const { enrichment: attEnrichment, summary: attEnrichSummary } = useAttachmentDraftsEnrichment(attachmentDrafts, props.chatLLM, chatLLMSupportsImages);
+  const { attEnrichment, attEnrichSummary, confirmUnsupportedLLMAttachments } = useLLMImageInputPolicy(chatLLM, attachmentDrafts);
+  const attachmentsBusy = !!showChatAttachments && attachmentDrafts.some(attachmentDraftIsBusy);
 
   // drag/drop
   const { dragContainerSx, dropComponent, handleContainerDragEnter, handleContainerDragStart } = useComposerDragDrop(!props.isMobile, attachAppendDataTransfer);
@@ -220,14 +251,22 @@ export function Composer(props: {
 
   // tokens derived state
 
-  const tokensComposerTextDebounced = useTextTokenCount(composeText, props.chatLLM, 800, 1600);
+  const tokensComposerTextDebounced = useTextTokenCount(composeText, chatLLM, 800, 1600);
   let tokensComposer = (tokensComposerTextDebounced ?? 0) + (attEnrichSummary.totalTokensApprox || 0);
-  if (props.chatLLM && tokensComposer > 0)
-    tokensComposer += glueForMessageTokens(props.chatLLM);
+  if (chatLLM && tokensComposer > 0)
+    tokensComposer += glueForMessageTokens(chatLLM);
   const tokensHistory = _historyTokenCount;
-  const tokensResponseMax = getModelParameterValueWithFallback('llmResponseTokens', props.chatLLM?.initialParameters, props.chatLLM?.userParameters, 0) ?? 0 /* if null, assume 0*/;
-  const tokenLimit = getLLMContextTokens(props.chatLLM) ?? 0;
-  const tokenChatPricing = React.useMemo(() => llmChatPricing_adjusted(props.chatLLM), [props.chatLLM]);
+
+  // the model's context, response budget and price for the token meters, from the same parameter values a send uses
+  const { tokenLimit, tokensResponseMax, tokenChatPricing } = React.useMemo(() => {
+    if (!chatLLM) return { tokenLimit: 0, tokensResponseMax: 0, tokenChatPricing: undefined };
+    const llmParameters = getAllModelParameterValues(chatLLM.initialParameters, chatLLM.userParameters);
+    return {
+      tokenLimit: getLLMContextTokens(chatLLM) ?? 0,
+      tokensResponseMax: llmParameters.llmResponseTokens ?? 0, // if null, assume 0
+      tokenChatPricing: llmChatPricing_multipliedFromParams(chatLLM, llmParameters).pricing,
+    };
+  }, [chatLLM]);
 
 
   // Effect: load initial text if queued up (e.g. by /link/share_targetF)
@@ -239,7 +278,7 @@ export function Composer(props: {
   }, [setComposeText, setStartupText, startupText]);
 
   // Effect: notify the parent of presence/absence of content
-  const isContentful = composeText.length > 0 || !!attachmentDrafts.length;
+  const isContentful = composeText.length > 0 || !!attachmentDrafts.length || !!pendingParts?.length;
   const { onComposerHasContent } = props;
   React.useEffect(() => {
     onComposerHasContent?.(isContentful);
@@ -256,43 +295,38 @@ export function Composer(props: {
     conversationOverlayStore?.getState().clearInReferenceTo();
   }, [conversationOverlayStore]);
 
+  const handleRemovePendingPart = React.useCallback((part: DComposerPendingPart) => {
+    conversationOverlayStore?.getState().removePendingPart(part);
+  }, [conversationOverlayStore]);
+
   React.useEffect(() => {
     if (inReferenceTo?.length)
       setTimeout(() => composerTextAreaRef.current?.focus(), 1 /* prevent focus theft */);
   }, [composerTextAreaRef, inReferenceTo]);
 
 
-  // Confirmation Modals
-
-  const confirmProceedIfAttachmentsNotSupported = React.useCallback(async (): Promise<boolean> => {
-    if (attEnrichSummary.allCompatible) return true;
-    return await showPromisedOverlay('composer-unsupported-attachments', { rejectWithValue: false }, ({ onResolve, onUserReject }) => (
-      <ConfirmationModal
-        open
-        onClose={onUserReject}
-        onPositive={() => onResolve(true)}
-        confirmationText='Some attached files may not be fully compatible with the current AI model. This could affect processing. Would you like to review or proceed?'
-        positiveActionText='Proceed'
-        negativeActionText='Review Attachments'
-        title='Attachment Compatibility Notice'
-      />
-    ));
-  }, [attEnrichSummary.allCompatible, showPromisedOverlay]);
-
-
   // Primary button
 
   const _handleClearText = React.useCallback(() => {
     setComposeText('');
+    clearEnhancerHint();
     attachmentsRemoveAll();
     handleInReferenceToClear();
-  }, [attachmentsRemoveAll, handleInReferenceToClear, setComposeText]);
+    conversationOverlayStore?.getState().clearPendingParts();
+  }, [attachmentsRemoveAll, clearEnhancerHint, conversationOverlayStore, handleInReferenceToClear, setComposeText]);
 
   const _handleSendActionUnguarded = React.useCallback(async (_chatExecuteMode: ChatExecuteMode, composerText: string): Promise<boolean> => {
     if (!isValidConversation(targetConversationId)) return false;
 
+    // no send while a draft is still loading or converting: it has no fragments yet, and the take below would send without it
+    const canAttach = chatExecuteModeCanAttach(_chatExecuteMode, props.capabilityHasT2IEdit);
+    if (canAttach && conversationOverlayStore?.getState().attachmentDrafts.some(attachmentDraftIsBusy)) {
+      addSnackbar({ key: 'chat-attachments-busy', message: 'Please wait for the attachments to finish loading.', type: 'info' });
+      return false;
+    }
+
     // await user confirmation (or rejection) if attachments are not supported
-    if (!await confirmProceedIfAttachmentsNotSupported()) return false;
+    if (!await confirmUnsupportedLLMAttachments()) return false;
 
     // validate some chat mode inputs
     const isDraw = _chatExecuteMode === 'generate-image';
@@ -307,8 +341,9 @@ export function Composer(props: {
     if (composerText)
       fragments.push(createTextContentFragment(composerText + composerTextSuffix));
 
-    const canAttach = chatExecuteModeCanAttach(_chatExecuteMode, props.capabilityHasT2IEdit);
     if (canAttach) {
+      // Enhancer-pending media and uploaded files join the same send-order policy.
+      fragments.push(...(pendingParts || []).map(part => createHostedResourceContentFragment(part.resource)));
       const attachmentFragments = await attachmentsTakeAllFragments('global', 'app-chat');
       fragments.push(...attachmentFragments);
     }
@@ -322,11 +357,12 @@ export function Composer(props: {
     const metadata = inReferenceTo?.length ? { inReferenceTo: inReferenceTo } : undefined;
 
     // send the message - NOTE: if successful, the ownership of the fragments is transferred to the receiver, so we just clear them
-    const enqueued = onAction(targetConversationId, _chatExecuteMode, fragments, metadata);
+    const sortedUserFragments = orderedUserFragments(fragments, getUserMessageFragmentPlacement());
+    const enqueued = onAction(targetConversationId, _chatExecuteMode, sortedUserFragments, metadata);
     if (enqueued)
       _handleClearText();
     return enqueued;
-  }, [targetConversationId, confirmProceedIfAttachmentsNotSupported, composerTextSuffix, props.capabilityHasT2IEdit, inReferenceTo, onAction, _handleClearText, attachmentsTakeAllFragments]);
+  }, [targetConversationId, confirmUnsupportedLLMAttachments, composerTextSuffix, props.capabilityHasT2IEdit, inReferenceTo, onAction, _handleClearText, attachmentsTakeAllFragments, conversationOverlayStore, pendingParts]);
 
   const handleSendAction = React.useCallback(async (chatExecuteMode: ChatExecuteMode, composerText: string): Promise<boolean> => {
     setSendStarted(true);
@@ -359,7 +395,9 @@ export function Composer(props: {
       void AudioGenerator.chatAutoSend();
       // void AudioPlayer.playUrl('/sounds/mic-off-mid.mp3');
       // }
-      void handleSendAction(chatExecuteMode, nextText); // fire/forget
+      void handleSendAction(chatExecuteMode, nextText).then(sent => {
+        if (!sent) setComposeText(nextText); // a refused send (attachments still loading) keeps what was dictated
+      });
     } else {
       // if scheduled for send but not sent, clear the send state
       if (result.flagSendOnDone)
@@ -522,7 +560,8 @@ export function Composer(props: {
     providerStarredMessages(onActileEmbedMessage),
   ], [conversationOverlayStore, onActileCommandPaste, onActileEmbedMessage]);
 
-  const { actileComponent, actileInterceptKeydown, actileInterceptTextChange } = useActileManager(actileProviders, composerTextAreaRef);
+  const disableActile = chatExecuteMode === 'generate-image';
+  const { actileComponent, actileInterceptKeydown, actileInterceptTextChange } = useActileManager(!disableActile, actileProviders, composerTextAreaRef);
 
 
   // Type...
@@ -545,14 +584,14 @@ export function Composer(props: {
 
       // Alt (Windows) or Option (Mac) + Enter: append the message instead of sending it
       if (e.altKey && !e.metaKey && !e.ctrlKey) {
-        if (await handleSendAction('append-user', composeText)) // 'alt+enter' -> write
+        if (!assistantAbortible && await handleSendAction('append-user', composeText)) // 'alt+enter' -> write, not while a reply streams (the send would abort it)
           e.stopPropagation();
         return e.preventDefault();
       }
 
       // Ctrl (Windows) or Command (Mac) + Enter: send for beaming
       if (e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (await handleSendAction('beam-content', composeText)) // 'ctrl+enter' -> beam
+        if (!assistantAbortible && await handleSendAction('beam-content', composeText)) // 'ctrl+enter' -> beam, same gate
           e.stopPropagation();
         return e.preventDefault();
       }
@@ -586,7 +625,7 @@ export function Composer(props: {
 
   // Attachments Up
 
-  const handleAttachCtrlV = useAttachHandler_PasteIntercept(attachAppendDataTransfer);
+  const handleAttachCtrlV = useAttachHandler_PasteIntercept(attachAppendDataTransfer, enhancersOptions);
   const handleAttachFiles = useAttachHandler_Files(attachAppendFile);
   const handleOpenCamera = useAttachHandler_CameraOpen(attachAppendFile);
   const handleAttachScreenCapture = useAttachHandler_ScreenCapture(attachAppendFile);
@@ -620,10 +659,10 @@ export function Composer(props: {
   useGlobalShortcuts('ChatComposer', React.useMemo(() => {
     const composerShortcuts: ShortcutObject[] = [];
     if (showChatAttachments) {
-      composerShortcuts.push({ key: 'f', ctrl: true, shift: true, action: () => openFileForAttaching(true, handleAttachFiles), description: 'Attach File' });
+      composerShortcuts.push({ key: 'f', ctrl: true, shift: true, action: () => openFileForAttaching(true, handleAttachFiles), description: 'Attach File' /*, startDecoratorIcon: AddRoundedIcon as ShortcutObject['startDecoratorIcon'] */ });
       composerShortcuts.push({ key: 'l', ctrl: true, shift: true, action: openWebInputDialog, description: 'Attach Link' });
       if (supportsClipboardRead())
-        composerShortcuts.push({ key: 'v', ctrl: true, shift: true, action: attachAppendClipboardItems, description: 'Attach Clipboard' });
+        composerShortcuts.push({ key: 'v', ctrl: true, shift: true, action: attachAppendClipboardItems, description: 'Attach Clipboard' /*, startDecoratorIcon: AddRoundedIcon as ShortcutObject['startDecoratorIcon'] */ });
       // Future: keep reactive state here to support Live Screen Capture and more
       // if (supportsScreenCapture)
       //   composerShortcuts.push({ key: 's', ctrl: true, shift: true, action: openScreenCaptureDialog, description: 'Attach Screen Capture' });
@@ -690,16 +729,20 @@ export function Composer(props: {
     return actions[Math.floor(Math.random() * actions.length)];
   }, [props.capabilityHasT2I]);
 
+  // input-enhancer hints of the current model (e.g. 'paste a video link')
+  const enhancerHints = !enhancersOptions ? [] : attachmentEnhancersPlaceholderHints(COMPOSER_INPUT_ENHANCERS, chatLLM);
+
   let textPlaceholder: string =
     isDraw ? 'Describe what you would like to see...'
       : isReAct ? 'Ask a multi-step reasoning question...'
         : isTextBeam ? 'Combine insights from multiple AI models...'
           : showChatInReferenceTo ? 'Chat about this...'
             : 'Type'
-            + (props.isDeveloperMode ? ' · attach code' : '')
-            + (isDesktop ? ` · drop ${props.isDeveloperMode ? 'source' : 'files'}` : '')
+            + (isDeveloperMode ? ' · attach code' : '')
+            + (isDesktop ? ` · drop ${isDeveloperMode ? 'source' : 'files'}` : '')
             + ` · ${placeholderAction}`
             + (recognitionState.isAvailable ? ' · ramble' : '')
+            + enhancerHints.map(hint => ` · ${hint}`).join('')
             + '...';
 
   if (isDesktop && timeToShowTips && !isDraw) {
@@ -832,10 +875,37 @@ export function Composer(props: {
                       />
                       : <ComposerTextAreaActions
                         agiAttachmentPrompts={agiAttachmentPrompts}
-                        inReferenceTo={inReferenceTo}
                         onAppendAndSend={handleAppendTextAndSend}
-                        onRemoveReferenceTo={handleRemoveInReferenceTo}
-                      />
+                      >
+                        {(!!inReferenceTo?.length || !!pendingParts?.length || !!enhancerHintItem) && (
+                          <>
+                            {/* In-Reference-To bubbles */}
+                            {inReferenceTo?.map((item, index) => (
+                              <InReferenceToBubble
+                                key={index}
+                                item={item}
+                                onRemove={handleRemoveInReferenceTo}
+                                className='within-composer-focus'
+                              />
+                            ))}
+
+                            {/* Enhancer-pending part chips (e.g. video URLs) - dispatched to the owning enhancer's renderer */}
+                            {pendingParts?.map((part, index) => {
+                              const enhancer = COMPOSER_INPUT_ENHANCERS.find(e => e.ownsPart(part));
+                              if (!enhancer) return null;
+                              const PendingChip = enhancer.PendingChip;
+                              return <PendingChip key={index} part={part} onRemove={() => handleRemovePendingPart(part)} />;
+                            })}
+
+                            {/* Capability hint from a disabled enhancer (e.g. video URL pasted on a non-video model) */}
+                            {!!enhancerHintItem && COMPOSER_INPUT_ENHANCERS.map(enhancer => {
+                              const DisabledMatchHint = enhancer.DisabledMatchHint;
+                              if (!DisabledMatchHint || !enhancer.ownsPart(enhancerHintItem.part)) return null;
+                              return <DisabledMatchHint key={enhancer.id} {...enhancerHintItem} />;
+                            })}
+                          </>
+                        )}
+                      </ComposerTextAreaActions>
                     }
                     slotProps={{
                       textarea: {
@@ -880,7 +950,7 @@ export function Composer(props: {
                     {micIsRunning && (
                       <ButtonMicContinuationMemo
                         isActive={micContinuation}
-                        variant={micContinuation ? 'soft' : 'soft'} color={micContinuation ? 'primary' : 'neutral'} sx={{ background: micContinuation ? undefined : 'none' }}
+                        variant='soft' color={micContinuation ? 'primary' : 'neutral'}
                         onClick={handleToggleMicContinuation}
                       />
                     )}
@@ -946,6 +1016,7 @@ export function Composer(props: {
                   enrichment={attEnrichment}
                   enrichmentSummary={attEnrichSummary}
                   agiAttachmentPrompts={agiAttachmentPrompts}
+                  hasPendingMedia={!!pendingParts?.length}
                   onAttachmentDraftsAction={handleAttachmentDraftsAction}
                 />
               )}
@@ -987,7 +1058,7 @@ export function Composer(props: {
                     <Button
                       key='composer-act'
                       fullWidth
-                      disabled={noConversation /* || noLLM*/}
+                      disabled={noConversation || attachmentsBusy /* || noLLM*/}
                       loading={sendStarted}
                       loadingPosition='end'
                       onClick={handleSendClicked}

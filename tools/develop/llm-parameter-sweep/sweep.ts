@@ -16,7 +16,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import type { AixAPI_Access, AixAPI_Model, AixAPIChatGenerate_Request, AixTools_ToolDefinition, AixTools_ToolsPolicy, AixWire_Particles } from '~/modules/aix/server/api/aix.wiretypes';
-import type { IParticleTransmitter, ParticleCGDialectEndReason, ParticleServerLogLevel } from '~/modules/aix/server/dispatch/chatGenerate/parsers/IParticleTransmitter';
+import type { IParticleTransmitter, ParticleCGControlOp, ParticleCGDialectEndReason, ParticleDialectIssue, ParticleServerLogLevel } from '~/modules/aix/server/dispatch/chatGenerate/parsers/IParticleTransmitter';
 import type { ModelDescriptionSchema } from '~/modules/llms/server/llm.server.types';
 import { ChatGenerateDispatch, createChatGenerateDispatch } from '~/modules/aix/server/dispatch/chatGenerate/chatGenerate.dispatch';
 import { listModelsRunDispatch } from '~/modules/llms/server/listModels.dispatch';
@@ -142,16 +142,13 @@ const SWEEP_DEFINITIONS = [
   }),
 
 
-  // Gemini: thinking level (Gemini 3.x)
-  // - Pro supports: high, low
-  // - Flash supports: high, medium, low, minimal
-  // - null = dynamic (model decides)
+  // Gemini 3+: model-specific thinking levels. Gemini 4 Neon and Hydrogen add xhigh.
   defineSweep({
     name: 'gemini-thinking-level',
     description: 'Gemini thinkingConfig.thinkingLevel values',
     applicability: { type: 'dialects', dialects: ['gemini'] },
-    applyToModel: (value) => value ? { reasoningEffort: value } : {}, // null = dynamic mode, don't set level
-    values: ['minimal', 'low', 'medium', 'high'] satisfies (AixAPI_Model['reasoningEffort'] | null)[],
+    applyToModel: (value) => value ? { reasoningEffort: value } : {}, // null = vendor default
+    values: ['minimal', 'low', 'medium', 'high', 'xhigh'] satisfies (AixAPI_Model['reasoningEffort'] | null)[],
     mode: 'enumerate',
   }),
 
@@ -190,6 +187,28 @@ const SWEEP_DEFINITIONS = [
     applicability: { type: 'dialects', dialects: ['xai'] },
     applyToModel: (value) => ({ vndXaiWebSearch: value }),
     values: ['auto'] satisfies AixAPI_Model['vndXaiWebSearch'][],
+    mode: 'enumerate',
+  }),
+
+  // Meta AI: reasoning effort (Responses API)
+  // Muse Spark / Wonder: minimal/low/medium/high/xhigh, plus 'max' on muse-wonder-1.0, muse-spark-1.3 and 1.3-contributor
+  // (served since 2026-10). 'none' 400s on every model.
+  defineSweep({
+    name: 'metaai-reasoning-effort',
+    description: 'Meta reasoning.effort values',
+    applicability: { type: 'dialects', dialects: ['metaai'] },
+    applyToModel: (value) => ({ reasoningEffort: value }),
+    values: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] satisfies AixAPI_Model['reasoningEffort'][],
+    mode: 'enumerate',
+  }),
+
+  // Meta AI: web search context (the OpenAI-shaped hosted web_search tool; $2.50 / 1K queries)
+  defineSweep({
+    name: 'metaai-web-search',
+    description: 'Meta web_search search_context_size values',
+    applicability: { type: 'dialects', dialects: ['metaai'] },
+    applyToModel: (value) => ({ vndOaiWebSearchContext: value }),
+    values: ['low', 'medium', 'high'] satisfies AixAPI_Model['vndOaiWebSearchContext'][],
     mode: 'enumerate',
   }),
 
@@ -282,9 +301,14 @@ const TOOL_PROBE_DEFINITIONS: ToolProbeDefinition[] = [
     validateArgs: (args) => typeof args?.location === 'string' && args.location.length > 0,
     // [2026-06-09] 'required' must reflect raw API support for forced tool use: on adaptive-only Anthropic
     // models (Fable/Mythos 5) the adapter downgrades 'any' -> 'auto' + system hint, which would pass here.
-    preflightFail: (body, dialect) => dialect !== 'anthropic' ? null
-      : body?.tool_choice?.type === 'any' ? null
-        : `coerced on wire: tool_choice=${JSON.stringify(body?.tool_choice ?? null)} (expected type 'any')`,
+    // [2026-09-02] same for Meta (tool_choice accepts only 'auto', the Responses adapter degrades). Judged only when
+    // the body carries a `tool_choice` (Anthropic object / OpenAI-family string); Gemini's tool_config is not inspected.
+    preflightFail: (body) => {
+      const tc = body?.tool_choice;
+      if (tc === undefined || tc === null) return null;
+      const forced = tc?.type === 'any' || tc?.type === 'function' || tc === 'required';
+      return forced ? null : `coerced on wire: tool_choice=${JSON.stringify(tc)} (expected a forced tool choice)`;
+    },
   },
   {
     name: 'fn',
@@ -353,16 +377,21 @@ function isSweepNeutered(sweepName: string, passingValues: SweepValue[]): boolea
 // Types
 // ============================================================================
 
+// ANSI only on a terminal: piped or captured logs stay plain text
+const _ansi = (code: string) => process.stdout.isTTY ? `\x1b[${code}m` : '';
 const COLORS = {
-  reset: '\x1b[0m',
-  bright: '\x1b[1m',
-  dim: '\x1b[2m',
-  red: '\x1b[31m',
-  green: '\x1b[32m',
-  yellow: '\x1b[33m',
-  cyan: '\x1b[36m',
-  magenta: '\x1b[35m',
+  reset: _ansi('0'),
+  bright: _ansi('1'),
+  dim: _ansi('2'),
+  red: _ansi('31'),
+  green: _ansi('32'),
+  yellow: _ansi('33'),
+  cyan: _ansi('36'),
+  magenta: _ansi('35'),
 } as const;
+
+// Non-streaming reasoning calls can take minutes; past this a request is 'blocked' (no verdict), never a hang
+const REQUEST_TIMEOUT_MS = 240_000;
 
 interface CliOptions {
   config?: string;
@@ -442,7 +471,7 @@ type ErrorCategory =
 
 class SweepCollectorTransmitter implements IParticleTransmitter {
   text: string = '';
-  dialectIssue: string | null = null;
+  dialectIssue: string | null = null; // the first issue that failed the generation, or a filter stop: the probe failed
   tokenStopReason: AixWire_Particles.GCTokenStopReason | null = null;
   endReason: string | null = null;
 
@@ -465,8 +494,10 @@ class SweepCollectorTransmitter implements IParticleTransmitter {
     this.endReason = reason;
   }
 
-  setDialectTerminatingIssue(dialectText: string, _symbol: string | null, _serverLog: ParticleServerLogLevel): void {
-    this.dialectIssue = dialectText;
+  addDialectIssue(issue: ParticleDialectIssue, _serverLog?: ParticleServerLogLevel): void {
+    // the first issue that fails the generation: the probe failed (its words replace a bare filter stop reason)
+    if (issue.code !== 'service-tool' && issue.effect !== 'notice' && (this.dialectIssue === null || this.dialectIssue === this.tokenStopReason))
+      this.dialectIssue = issue.text || [issue.code ?? 'service-error', issue.causeCode, issue.detail].filter(Boolean).join(': ');
   }
 
   // Parts data - only collect text, everything else is a no-op
@@ -484,6 +515,7 @@ class SweepCollectorTransmitter implements IParticleTransmitter {
   appendImageInline(_mimeType: string, _base64Data: string, _label: string, _generator: string, _prompt: string): void { /* no-op */ }
   appendVideoInline(_mimeType: string, _base64Data: string, _label: string, _generator: string): void { /* no-op */ }
   appendHostedResource(_hres: any): void { /* no-op */ }
+  appendVoidNotice(_vnt: any): void { /* no-op */ }
   startFunctionCallInvocation(id: string | null, functionName: string, _expectedArgsFmt: 'incr_str' | 'json_object', args: string | object | null): void {
     this.fnInvocationCount++;
     if (this.firstFnName === null) {
@@ -506,7 +538,7 @@ class SweepCollectorTransmitter implements IParticleTransmitter {
   appendUrlCitation(_title: string, _url: string, _citationNumber?: number, _startIndex?: number, _endIndex?: number, _textSnippet?: string, _pubTs?: number): void { /* no-op */ }
 
   // Special
-  sendCGControl(_cgCOp: AixWire_Particles.ChatControlOp, _flushQueue?: boolean): void { /* no-op */ }
+  sendCGControl(_cgCOp: ParticleCGControlOp, _flushQueue?: boolean): void { /* no-op */ }
   sendOperationState(_mot: 'search-web' | 'gen-image' | 'code-exec', _text: string, _opts?: any): void { /* no-op */ }
   sendSetVendorState(svs: any): void {
     // Capture Gemini thoughtSignature for round-trip tool continuity (see parser: sendSetVendorState({p:'svs', vendor:'gemini', state:{thoughtSignature}}))
@@ -518,7 +550,12 @@ class SweepCollectorTransmitter implements IParticleTransmitter {
   setModelName(_modelName: string): void { /* no-op */ }
   setProviderInfraLabel(_label: string): void { /* no-op */ }
   setUpstreamHandle(_handle: string, _type: string): void { /* no-op */ }
-  setTokenStopReason(reason: AixWire_Particles.GCTokenStopReason): void { this.tokenStopReason = reason; }
+  setTokenStopReason(reason: AixWire_Particles.GCTokenStopReason): void {
+    this.tokenStopReason = reason;
+    // a filter stop the parser has no words for is stated by the transmitter's end, which this collector has none of
+    if (reason.startsWith('filter-'))
+      this.dialectIssue ??= reason;
+  }
   updateMetrics(_update: Partial<AixWire_Particles.CGSelectMetrics>): void { /* no-op */ }
 }
 
@@ -627,6 +664,7 @@ async function testParameterValue(
       model,
       chatGenerate,
       false, // streaming = false
+      undefined, // sessionAffinityId = none
       false, // enableResumability = false
     );
   } catch (error: any) {
@@ -652,11 +690,13 @@ async function testParameterValue(
   }
 
 
+  const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   try {
     // Execute the request
     const response = await fetchResponseOrTRPCThrow({
       ...dispatch.request,
       name: `Sweep-${sweepDef.name}`,
+      signal: timeoutSignal,
       throwWithoutName: true,
     });
 
@@ -738,6 +778,9 @@ async function testParameterValue(
   } catch (error: any) {
     const durationMs = Date.now() - startTime;
 
+    if (timeoutSignal.aborted)
+      return makeResult({ outcome: 'blocked', errorCategory: 'abort', errorMessage: `timeout ${REQUEST_TIMEOUT_MS / 1000}s`, verboseLogs: [`[timeout ${REQUEST_TIMEOUT_MS / 1000}s]`], durationMs });
+
     // Structured HTTP/connection error from fetchResponseOrTRPCThrow
     if (error instanceof TRPCFetcherError) {
       const errorMessage = (error.message || '').slice(0, 300);
@@ -799,7 +842,7 @@ async function _dispatchAndCollect(
   let dispatch: ChatGenerateDispatch | undefined;
 
   try {
-    dispatch = await createChatGenerateDispatch(access, model, chatGenerate, false, false);
+    dispatch = await createChatGenerateDispatch(access, model, chatGenerate, false, undefined /* sessionAffinityId */, false);
   } catch (error: any) {
     const errorMessage = error?.message ? String(error.message).slice(0, 300) : String(error).slice(0, 300);
     return {
@@ -825,10 +868,12 @@ async function _dispatchAndCollect(
       };
   }
 
+  const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   try {
     const response = await fetchResponseOrTRPCThrow({
       ...dispatch.request,
       name: probeLabel,
+      signal: timeoutSignal,
       throwWithoutName: true,
     });
     const body = await response.text();
@@ -863,6 +908,11 @@ async function _dispatchAndCollect(
     return { collector, verboseLogs, debugRequestBody };
 
   } catch (error: any) {
+    if (timeoutSignal.aborted)
+      return {
+        collector, verboseLogs, debugRequestBody,
+        fatalResult: { outcome: 'blocked', errorCategory: 'abort', errorMessage: `timeout ${REQUEST_TIMEOUT_MS / 1000}s`, verboseLogs: [`[timeout ${REQUEST_TIMEOUT_MS / 1000}s]`] },
+      };
     if (error instanceof TRPCFetcherError) {
       const errorMessage = (error.message || '').slice(0, 300);
       const isTransient = error.httpStatus === 503 || error.httpStatus === 429;
@@ -1283,7 +1333,7 @@ function saveDialectResults(dialect: string, dialectResults: DialectReultsByMode
   // Insert header comments after opening brace
   const comment1 = '"_comment": "API-validated parameter values. null=undefined/missing. Values are tested and working. Note: temperature is continuous, not discrete.",';
   const comment2 = `"_evaluated": "Evaluated: ${evaluatedSweeps.sort().join(', ')}. If missing, the parameter is not supported by that model.",`;
-  const comment3 = modelFilter ? `"_modelFilter": "${modelFilter}",` : '';
+  const comment3 = modelFilter ? `"_modelFilter": ${JSON.stringify(modelFilter)},` : '';
   const comments = [comment1, comment2, comment3].filter(Boolean).join('\n  ');
   const json = jsonBody.replace(/^\{\n {2}/, '{\n  ' + comments + '\n  ');
   fs.writeFileSync(filePath, json + '\n', 'utf-8');
@@ -1428,6 +1478,7 @@ function createSingleVendorConfig(dialect: string, key: string, host?: string): 
     case 'groq':
     case 'lmstudio':
     case 'localai':
+    case 'metaai':
     case 'mistral':
     case 'moonshot':
     case 'openrouter':
@@ -1439,7 +1490,6 @@ function createSingleVendorConfig(dialect: string, key: string, host?: string): 
         oaiKey: key,
         oaiOrg: '',
         oaiHost: host || '',
-        heliKey: '',
       } as any;
       break;
 
@@ -1448,7 +1498,6 @@ function createSingleVendorConfig(dialect: string, key: string, host?: string): 
         dialect: 'anthropic',
         anthropicKey: key,
         anthropicHost: host || null,
-        heliconeKey: null,
       } as any;
       break;
 
@@ -1513,7 +1562,7 @@ ${COLORS.bright}Config file format (SweepConfig):${COLORS.reset}
     "maxTokens": 128,
     "vendors": {
       "openai": {
-        "access": { "dialect": "openai", "oaiKey": "sk-...", "oaiOrg": "", "oaiHost": "", "heliKey": "" },
+        "access": { "dialect": "openai", "oaiKey": "sk-...", "oaiOrg": "", "oaiHost": "" },
         "sweeps": ["temperature", "oai-reasoning-effort", "oai-verbosity"],
         "modelFilter": "gpt-4o",
         "baseModelOverrides": {}
@@ -1681,7 +1730,7 @@ async function runSweep(
     // 1. List models for this vendor
     let models: ModelDescriptionSchema[];
     try {
-      models = await listModelsRunDispatch(access);
+      ({ models } = await listModelsRunDispatch(access));
       // print first...last
       console.log(`  Found ${COLORS.bright}${models.length}${COLORS.reset} models: ${models.length > 2 ? models[0].id + ' ... ' + models[models.length - 1].id : models.map(m => m.id).join(', ')}`);
     } catch (error: any) {

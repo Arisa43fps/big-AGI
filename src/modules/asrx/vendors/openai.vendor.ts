@@ -27,8 +27,9 @@ export const ASRxVendorOpenAI: IASRxVendor<'openai'> = {
   },
 
   capabilities: {
-    languageDetection: false, // whisper auto-detects but the simple response doesn't return it
-    diarization: false,
+    diarization: true,        // via the gpt-4o-transcribe-diarize model (profile.diarize)
+    languageDetection: true,  // gpt-transcribe reports detected ISO codes (languages[]); whisper-1 via verbose_json; gpt-4o-transcribe doesn't report it
+    topicDetection: false,
     interimResults: false,    // batch only
     wordTimestamps: true,     // via verbose_json response_format (whisper-1)
   },
@@ -40,7 +41,7 @@ export const ASRxVendorOpenAI: IASRxVendor<'openai'> = {
 
   getDefaultProfile: () => ({
     dialect: 'openai',
-    asrModel: ASRX_DEFAULTS.OPENAI_MODEL,
+    // no asrModel: Auto
     // language: undefined -> auto-detect
   }),
 };

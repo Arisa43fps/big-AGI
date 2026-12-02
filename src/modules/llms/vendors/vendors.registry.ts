@@ -11,8 +11,11 @@ import { ModelVendorGemini } from './gemini/gemini.vendor';
 import { ModelVendorGroq } from './groq/groq.vendor';
 import { ModelVendorLMStudio } from './lmstudio/lmstudio.vendor';
 import { ModelVendorLocalAI } from './localai/localai.vendor';
+import { ModelVendorMetaAI } from './metaai/metaai.vendor';
 import { ModelVendorMistral } from './mistral/mistral.vendor';
+import { ModelVendorModular } from './modular/modular.vendor';
 import { ModelVendorMoonshot } from './moonshot/moonshot.vendor';
+import { ModelVendorNvidiaNIM } from './nvidianim/nvidianim.vendor';
 import { ModelVendorOllama } from './ollama/ollama.vendor';
 import { ModelVendorOpenAI } from './openai/openai.vendor';
 import { ModelVendorOpenRouter } from './openrouter/openrouter.vendor';
@@ -37,8 +40,11 @@ export type ModelVendorId =
   | 'groq'
   | 'lmstudio'
   | 'localai'
+  | 'metaai'
   | 'mistral'
+  | 'modular'
   | 'moonshot'
+  | 'nvidianim'
   | 'ollama'
   | 'openai'
   | 'openrouter'
@@ -62,8 +68,11 @@ const MODEL_VENDOR_REGISTRY = {
   groq: ModelVendorGroq,
   lmstudio: ModelVendorLMStudio,
   localai: ModelVendorLocalAI,
+  metaai: ModelVendorMetaAI,
   mistral: ModelVendorMistral,
+  modular: ModelVendorModular,
   moonshot: ModelVendorMoonshot,
+  nvidianim: ModelVendorNvidiaNIM,
   ollama: ModelVendorOllama,
   openai: ModelVendorOpenAI,
   openrouter: ModelVendorOpenRouter,

@@ -31,6 +31,8 @@ export const noBackdropSlotProps = {
 export function GoodModal(props: {
   title?: React.ReactNode,
   titleStartDecorator?: React.JSX.Element,
+  titleAfter?: React.ReactNode, // rendered right after the title, outside its ellipsis clip
+  titleEndDecorator?: React.ReactNode, // rendered in the title bar's button cluster, before the fullscreen/close buttons
   strongerTitle?: boolean,
   noTitleBar?: boolean,
   dividers?: boolean,
@@ -118,6 +120,11 @@ export function GoodModal(props: {
     dragFromDialogRef.current = true;
   }, []);
 
+  // a press released inside the dialog is a plain click, not a drag onto the backdrop
+  const handleMouseUpWithinDialog = React.useCallback(() => {
+    dragFromDialogRef.current = false;
+  }, []);
+
   const handleOnClose = React.useCallback((event: React.BaseSyntheticEvent, reason: 'backdropClick' | 'escapeKeyDown' | 'closeClick') => {
     // ignore clicks on the backdrop that started from within the dialog
     const ignoreDragOnBackdrop = reason === 'backdropClick' && (dragFromDialogRef.current || !!props.disableBackdropClose);
@@ -143,6 +150,7 @@ export function GoodModal(props: {
           invertedColors={props.themedColor ? true : undefined}
           className={props.animateEnter ? 'agi-animate-enter' : ''}
           onMouseDown={handleMouseDownWithinDialog /* to fix the Backdrop drag-closes issue */}
+          onMouseUp={handleMouseUpWithinDialog}
           sx={dialogSx}
         >
 
@@ -153,9 +161,14 @@ export function GoodModal(props: {
               {props.title || ''}
             </Typography>
 
+            {/* optional controls right after the title; the auto margin keeps the buttons cluster at the end */}
+            {!!props.titleAfter && <Box sx={{ ml: 1, mr: 'auto' }}>{props.titleAfter}</Box>}
+
             {/* buttons */}
-            {(hasFullscreenButton || !!props.onClose) && (
+            {(hasFullscreenButton || !!props.onClose || !!props.titleEndDecorator) && (
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mr: -0.5 }}>
+                {/* optional caller controls */}
+                {props.titleEndDecorator}
                 {/* optional fullscreen button */}
                 {hasFullscreenButton && (
                   <IconButton aria-label={showFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'} size='sm' onClick={toggleFullscreen} sx={{ my: -1 }}>

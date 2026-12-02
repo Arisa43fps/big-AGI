@@ -1,0 +1,297 @@
+import { LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision } from '~/common/stores/llms/llms.types';
+import { Release } from '~/common/app.release';
+
+import type { ModelDescriptionSchema } from '../../llm.server.types';
+import { llmDevCheckModels_DEV, llmsLabelUncurated } from '../../models.mappings';
+
+// --- NVIDIA NIM Model ID inference (auto-derived from _knownNvidiaNIMModels) ---
+export type LlmsNvidiaNIMModelId = typeof _knownNvidiaNIMModels[number]['id'];
+
+
+/**
+ * NVIDIA API Catalog (build.nvidia.com), served on integrate.api.nvidia.com - free, rate-limited (~40 RPM/account).
+ *
+ * CURATED TABLE, refreshed via `tools/develop/nvidianim-catalog-sync/` (see its README):
+ * - `GET /v1/models` returns only ids (its `created` is a constant sentinel, `owned_by` mirrors the id prefix),
+ *   and is a stale superset: ~half the listed ids are retired and hard-404. Ids resolve in 3 tiers:
+ *   curated (full metadata below) > denied (harvest-verified dead/non-chat/EOL, dropped) > unknown
+ *   (0-day arrivals: surfaced visible with a '[?]' label until the next harvest curates them -
+ *   NVIDIA is frequently the first host of new open models, so day-0 access matters).
+ * - Context windows below are MEASURED live against the endpoint (oversized-prompt probe), NOT taken from
+ *   build.nvidia.com pages, which mis-state them on ~25% of models (in both directions, up to 8x).
+ * - The catalog retires models about every 2 weeks. NGC DEPRECATION dates are a weak signal: they move, get
+ *   withdrawn, and most retirements arrive undated - the id drops out of `/v1/models` and 410s with the EOL
+ *   date in the body. A dated entry self-delists without any edit here: it carries an `// EOL <date>` marker
+ *   and goes on the next refresh. A free-tier timeout is not a retirement signal: such entries get hidden.
+ * - All models are served free of charge; NVIDIA's trial ToS allow prompt retention/training and disallow
+ *   production use - surfaced to the user in the vendor setup UI.
+ */
+
+// Shared param specs
+// - thinking models: binary toggle via `chat_template_kwargs` (see openai.chatCompletions.ts 'nvidianim' block);
+//   pinned to ['none','high'] as depth control is unverified on NVIDIA's serving stacks
+const _PS_Thinking = [{ paramId: 'llmVndMiscEffort' as const, enumValues: ['none', 'high'] }];
+
+const _freePrice: ModelDescriptionSchema['chatPrice'] = { input: 'free', output: 'free' };
+
+type _NvidiaNIMModelDef = Omit<ModelDescriptionSchema, 'id' | 'created' | 'updated' | 'pubDate'> & {
+  id: string;
+  pubDate: string; // REQUIRED on every entry (upstream model release date, not NVIDIA's onboarding date)
+};
+
+const _knownNvidiaNIMModels = [
+
+  // --- NVIDIA Nemotron (first-party) ---
+  {
+    id: 'nvidia/nemotron-3-ultra-550b-a55b',
+    label: 'Nemotron 3 Ultra 550B',
+    description: 'NVIDIA flagship open hybrid Mamba-Transformer MoE (550B, 55B active), 1M context, reasoning and tool use.',
+    contextWindow: 1048576, // measured 2026-08-17 (1000000 on 2026-07-25 - NVIDIA raised it to the full 1Mi)
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning],
+    parameterSpecs: _PS_Thinking,
+    benchmark: { cbaElo: 1427 - 2 }, // lmarena: nvidia-nemotron-3-ultra-550b-a55b-nvfp4 - 2 (free trial catalog: yield to paid hosts of the same weights - NVIDIA is the native vendor here)
+    chatPrice: _freePrice,
+    pubDate: '20260604',
+  },
+  {
+    id: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    label: 'Nemotron 3.5 Super VL 120B',
+    description: 'Nemotron 3.5 Super early access: multimodal MoE (120B, 12B active) with image inputs, 1M context, reasoning and tool use.',
+    contextWindow: 1000000, // measured 2026-10-21 (build.nvidia.com advertises 262144)
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision],
+    parameterSpecs: _PS_Thinking, // verified 2026-10-21: chat_template_kwargs thinking:false zeroes reasoning_content
+    chatPrice: _freePrice,
+    pubDate: '20261015', // harvest: catalog createdDate
+  },
+  {
+    id: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    label: 'Nemotron 3.5 Lightning 30B',
+    description: 'Fastest Nemotron MoE (30B, 3B active), 1M context, reasoning and tool use. Text only.',
+    contextWindow: 1000000, // measured 2026-08-17 (build.nvidia.com advertises 1048576)
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning],
+    parameterSpecs: _PS_Thinking, // verified 2026-08-17: chat_template_kwargs thinking:false zeroes reasoning_content
+    benchmark: { cbaElo: 1348 - 2 }, // lmarena: nvidia-nemotron-3.5-lightning-30b-a3b-nvfp4 - 2 (free trial catalog: yield to paid hosts of the same weights - NVIDIA is the native vendor here)
+    chatPrice: _freePrice,
+    pubDate: '20260811', // harvest: catalog createdDate
+  },
+  {
+    id: 'nvidia/nemotron-3.5-bolt-e4b',
+    label: 'Nemotron 3.5 Bolt E4B',
+    description: 'Compact Nemotron 3.5 for reasoning, tool calling and agentic chat, with image inputs and 128K context. Thinking is off by default.',
+    contextWindow: 131072, // measured (build.nvidia.com advertises 65536)
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision], // reads images, although build.nvidia.com lists text input only
+    parameterSpecs: _PS_Thinking, // thinking OFF by default; chat_template_kwargs thinking:true turns reasoning_content on
+    chatPrice: _freePrice,
+    pubDate: '20261022', // harvest: catalog createdDate (first-party model, catalog date = release date)
+  },
+  {
+    id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    label: 'Nemotron 3 Nano Omni 30B',
+    description: 'Omni-modal Nemotron Nano (image, video and audio inputs), 1M context, reasoning.',
+    contextWindow: 1000000, // measured 2026-08-17
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision],
+    parameterSpecs: _PS_Thinking,
+    chatPrice: _freePrice,
+    pubDate: '20260428',
+  },
+
+  // --- Third-party frontier open models ---
+  {
+    id: 'meta/muse-glimmer-30b',
+    label: 'Muse Glimmer 30B',
+    description: 'Meta open multimodal reasoning model (30B dense) distilled from Muse Spark, with tool calling. Always reasons.',
+    contextWindow: 131072, // measured 2026-08-17
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision],
+    // no _PS_Thinking: verified 2026-08-17 that both chat_template_kwargs thinking:false and enable_thinking:false
+    // are ignored here - reasoning_content comes back either way, so a toggle would lie
+    benchmark: { cbaElo: 1426 - 2 }, // lmarena: muse-glimmer - 2 (yield to native vendor)
+    chatPrice: _freePrice,
+    pubDate: '20260810', // harvest: catalog createdDate
+  },
+  {
+    id: 'z-ai/glm-5.3-flash',
+    label: 'GLM 5.3 Flash',
+    description: 'Z.ai multimodal Flash on a new 320B MoE base (18B active), with image inputs, tool calling and the full 1M context. Always reasons.',
+    contextWindow: 1048576, // measured 2026-09-14
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision],
+    // no _PS_Thinking: chat_template_kwargs thinking:false is byte-identical to no kwargs
+    // (reasoning_content either way, as on Z.ai where thinking is compulsory), enable_thinking:false likewise, and
+    // top-level reasoning_effort is accepted but unvalidated ('xhigh' 200s) - any toggle here would lie
+    benchmark: { cbaElo: 1477 - 2 }, // lmarena: glm-5.3-flash - 2 (yield to native vendor)
+    chatPrice: _freePrice,
+    pubDate: '20260825', // = zai.models.ts 'glm-5.3-flash' (MIT weights, HF zai-org/GLM-5.3-Flash)
+    hidden: true, // free endpoint: first byte takes minutes (still listed, no NGC date)
+  },
+  {
+    id: 'stepfun-ai/step-5-preview',
+    label: 'Step 5 Preview',
+    description: 'StepFun multimodal MoE preview (~600B, 27B active) with image inputs, tool calling and the full 1M context. Always reasons.',
+    contextWindow: 1048576, // measured 2026-10-21 by bracketing (1.04M-token prompt accepted untruncated, 1.1M 400s) - its 400 body states no limit
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision],
+    // no _PS_Thinking: thinking:false, enable_thinking:false and reasoning_effort 'none' all leak the trace into content
+    // (ending in '</think>'); reasoning_effort low..max is validated and scales the trace, but the adapter does not send it here
+    benchmark: { cbaElo: 1448 - 2 }, // lmarena: step-5-preview - 2 (free trial catalog: yield to paid hosts of the same weights)
+    chatPrice: _freePrice,
+    pubDate: '20261015', // harvest: catalog createdDate
+  },
+  {
+    id: 'mistralai/mistral-large-4-1t-a52b',
+    label: 'Mistral Large 4',
+    description: 'Mistral AI open-weight flagship MoE (1T total, 52B active) with image inputs, tool calling and 1M context. Always reasons.',
+    contextWindow: 1048576, // measured: the 400 body states limit 1048576, and a 400K-token prompt is read back (build.nvidia.com advertises 262144)
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision],
+    // no _PS_Thinking: chat_template_kwargs thinking:false and enable_thinking:false still return reasoning_content
+    // (top-level reasoning_effort low|high still reason, none|max 400) - a toggle would lie
+    benchmark: { cbaElo: 1432 - 2 }, // lmarena: mistral-large-4 - 2 (yield to native vendor)
+    chatPrice: _freePrice,
+    pubDate: '20261006', // = mistral.models.ts 'mistral-large-4-0'
+  },
+  {
+    id: 'minimaxai/minimax-m3.1-flash',
+    label: 'MiniMax M3.1 Flash',
+    description: 'MiniMax open-weight multimodal MoE for coding and agentic work, with image inputs, tool calling and the full 1M context. Always reasons.',
+    contextWindow: 1048576, // measured: the 400 body states limit 1048576, and a 680K-token prompt is read back (build.nvidia.com advertises 262144)
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision],
+    // no _PS_Thinking: chat_template_kwargs thinking:false leaves the prompt unchanged and still returns reasoning_content
+    // (always thinks, as on MiniMax) - a toggle would lie
+    // no benchmark: no M3.1 row on lmarena
+    chatPrice: _freePrice,
+    pubDate: '20261019', // = minimax.models.ts 'MiniMax-M3.1-Flash'
+  },
+  {
+    id: 'google/gemma-4-31b-it',
+    label: 'Gemma 4 31B',
+    description: 'Google open multimodal model. CAUTION: NVIDIA serves 131K context and silently truncates longer inputs.',
+    contextWindow: 131072, // measured 2026-07-25 - build.nvidia.com claims 262144 but the endpoint SILENTLY truncates at 131072
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision],
+    parameterSpecs: _PS_Thinking,
+    benchmark: { cbaElo: 1451 - 2 }, // lmarena: gemma-4-31b - 2 (yield to native vendor)
+    chatPrice: _freePrice,
+    pubDate: '20260402', // = gemini.models.ts 'gemma-4-31b-it' (actual release; NVIDIA onboarding was later)
+  },
+
+  // --- Hidden: alive but niche, superseded, unreliable, or non-chat ---
+  {
+    id: 'poolside/laguna-xs-2.1',
+    label: 'Laguna XS 2.1',
+    description: 'Poolside compact coding-focused reasoning model. Can be slow to cold-start on the free endpoint.',
+    contextWindow: 262144, // measured 2026-07-25
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning],
+    parameterSpecs: _PS_Thinking,
+    chatPrice: _freePrice,
+    pubDate: '20260715', // harvest: catalog createdDate
+    hidden: true,
+  },
+  {
+    id: 'nvidia/riva-translate-4b-instruct-v2',
+    label: 'Riva Translate 4B v2',
+    description: 'Translation-specialized model (37 languages, few-shot prompting), 8K context.',
+    contextWindow: 8192, // measured 2026-08-17
+    interfaces: [LLM_IF_OAI_Chat],
+    chatPrice: _freePrice,
+    pubDate: '20260727', // harvest: catalog createdDate (first-party model, catalog date = release date)
+    hidden: true,
+  },
+  {
+    id: 'nvidia/ising-calibration-1.5-31b',
+    label: 'Ising Calibration 1.5 31B',
+    description: 'NVIDIA quantum-calibration VLM, preview (domain-specific, not for general chat).',
+    contextWindow: 131072, // measured 2026-08-17
+    interfaces: [LLM_IF_OAI_Chat, LLM_IF_OAI_Vision],
+    chatPrice: _freePrice,
+    pubDate: '20260720',
+    hidden: true,
+  },
+  // Guard/safety models - listed for programmatic users, hidden from the chat picker
+  {
+    id: 'nvidia/llama-3.1-nemotron-safety-guard-8b-v3',
+    label: 'Nemotron Safety Guard 8B v3',
+    description: 'NVIDIA content-safety classifier (not a chat model).',
+    contextWindow: 131072, // measured 2026-08-17
+    interfaces: [LLM_IF_OAI_Chat],
+    chatPrice: _freePrice,
+    pubDate: '20251028', // harvest: catalog createdDate
+    hidden: true,
+  },
+
+] as const satisfies readonly _NvidiaNIMModelDef[];
+
+// Ids of a 'Delisted' tail group: defs that outlive their listing to keep the editorial pins type-valid.
+// Such ids are permanently absent from /v1/models, so they are subtracted from the DEV drift check below -
+// otherwise they would fire the 'stale model defs (remove)' warning on every dev listing, and a real
+// stale entry would be lost in the noise. Empty: no def currently outlives its listing.
+const _delistedNvidiaNIMIds = new Set<string>([]);
+
+
+/**
+ * DENY LIST - ids verified dead or non-chat by the harvest tool (2026-11-17 run), and still listed.
+ * These are dropped from the listing entirely. Anything NOT curated and NOT here is a genuinely-new
+ * catalog arrival and gets a '[?]' 0-day entry. Regenerated by the harvest refresh: an id that left
+ * /v1/models leaves this list too (nothing to filter).
+ */
+const _retiredNvidiaNIMIds = [
+  // dead-entitlement: 404 "Function not found for account" - deployment removed
+  'google/gemma-3-12b-it', 'google/gemma-3-4b-it', 'nvidia/cosmos-reason2-8b',
+  'nvidia/nemotron-3.5-content-safety', // 404 on every account in production analytics, not only ours
+  // no-chat-route: embeddings / CLIP - not servable on /chat/completions
+  'bigcode/starcoder2-15b', 'snowflake/arctic-embed-l',
+  'nvidia/embed-qa-4', 'nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1', 'nvidia/llama-3.2-nv-embedqa-1b-v1',
+  'nvidia/nemotron-3-embed-1b', 'nvidia/nemotron-3.5-embed-1b', 'nvidia/nemotron-3.5-embed-8b',
+  'nvidia/nv-embedqa-mistral-7b-v2', 'nvidia/nvclip',
+  // probe-error: persistent 5xx
+  'nvidia/ai-synthetic-video-detector',
+  'nvidia/llama-3.1-nemoguard-8b-topic-control', // TensorRT CUDA 500s on every account
+  // EOL: NGC DEPRECATION date reached or within days
+  'openai/gpt-oss-20b', // EOL 2026-11-18
+] as const;
+
+
+/// Heuristic - used by the generic 'openai' dialect to route pre-existing custom-host services to this parser
+
+export function nvidiaNIMHeuristic(oaiUrl: string): boolean {
+  return oaiUrl.toLowerCase().includes('integrate.api.nvidia.com');
+}
+
+
+/// Models List transform
+
+const _knownById = new Map<string, _NvidiaNIMModelDef>(_knownNvidiaNIMModels.map(m => [m.id, m]));
+const _knownOrder = new Map<string, number>(_knownNvidiaNIMModels.map((m, i) => [m.id, i]));
+const _retiredIds = new Set<string>(_retiredNvidiaNIMIds);
+
+export function nvidiaNIMModelsToModelDescriptions(maybeModels: { id?: unknown, owned_by?: unknown }[]): ModelDescriptionSchema[] {
+
+  const apiIds = maybeModels.map(m => m.id).filter((id): id is string => typeof id === 'string');
+
+  // [DEV] drift detection: stale curated entries (in the table but gone from the API - user-breaking, remove ASAP);
+  // 0-day arrivals are intentionally NOT flagged here (they surface as hidden entries and via the harvest refresh);
+  // the knowingly-delisted defs are subtracted so the warning only ever means a NEW retirement
+  if (Release.IsNodeDevBuild)
+    llmDevCheckModels_DEV('NVIDIA NIM', apiIds, _knownNvidiaNIMModels.filter(m => !_delistedNvidiaNIMIds.has(m.id)).map(m => m.id), { checkUnknown: false });
+
+  return apiIds
+    // drop harvest-verified dead / non-chat / EOL ids (the API list is a stale superset)
+    .filter(id => !_retiredIds.has(id))
+    .map((id): ModelDescriptionSchema => {
+      const known = _knownById.get(id);
+      if (known) {
+        const { id: _id, ...rest } = known;
+        return { id, ...rest };
+      }
+      // 0-day arrival: neither curated nor denied - surfaced VISIBLE with generic metadata,
+      // '[?]'-prefixed per the house convention for unrecognized variants (see fromManualMapping).
+      // Auto-pick safety: strategies prefer ELO-carrying models, and the curated entries above hold
+      // the vendor's ELOs, so a null-metadata arrival cannot win utility/chat auto-assignment.
+      // NOTE: the registry-sync push filter identifies these by `[?]` label + null contextWindow.
+      return {
+        id,
+        label: llmsLabelUncurated(id.includes('/') ? id.slice(id.indexOf('/') + 1) : id),
+        description: `New NVIDIA catalog arrival '${id}', not yet curated - capabilities and context window unverified.`,
+        contextWindow: null,
+        interfaces: [LLM_IF_OAI_Chat],
+        chatPrice: _freePrice,
+      };
+    })
+    // table order is the display order (curated: flagships first, hidden tail last); 0-day arrivals sort last
+    .sort((a, b) => (_knownOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (_knownOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER) || a.id.localeCompare(b.id));
+}

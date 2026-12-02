@@ -1,4 +1,4 @@
-import { DModelInterfaceV1, LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision } from '~/common/stores/llms/llms.types';
+import { DModelInterfaceV1, LLM_IF_OAI_Chat, LLM_IF_OAI_Fn, LLM_IF_OAI_PromptCaching, LLM_IF_OAI_Reasoning, LLM_IF_OAI_Vision } from '~/common/stores/llms/llms.types';
 import { Release } from '~/common/app.release';
 
 import { createDebugWireLogger } from '~/server/wire';
@@ -29,33 +29,17 @@ const IF_CHAT_FN = [LLM_IF_OAI_Chat, LLM_IF_OAI_Fn];
  * Cerebras models - fast OpenAI-compatible inference (wafer-scale).
  * - models list: https://inference-docs.cerebras.ai/models/overview
  * - pricing: https://www.cerebras.ai/pricing (per-token rates from /public/v1/models)
- * - updated: 2026-06-30 (empirically verified caps/pricing against the live API)
+ * - updated: 2026-11-05
  *
  * EDITORIAL OVERRIDES: the /public/v1/models catalog carries pricing/limits/capabilities, but its
- * metadata is unreliable for preview models (e.g. it reports gemma-4-31b with all caps false and an
- * 8K context, yet the model actually does vision + tools + reasoning at 131K - verified live). So the
- * entries below WIN for known models; the catalog only fills in UNKNOWN/new models (forward-compat).
- * Llama/Qwen families remain Dedicated-Endpoints only and are not exposed on the public catalog.
+ * metadata lags for new models (it used to report gemma-4-31b with all caps false and an 8K context -
+ * since corrected). So the entries below WIN for known models; the catalog only fills in UNKNOWN/new
+ * models (forward-compat). Everything else Cerebras serves (GLM, Kimi, MiniMax, Mistral, DeepSeek,
+ * Llama, StepFun, the other Qwen sizes) is Dedicated-Endpoints only and never appears on the public catalog.
  */
 type _CerebrasModelDef = (KnownModel & { pubDate?: string }) | KnownLink;
 
 const _knownCerebrasModels = llmsDefineModels<_CerebrasModelDef>()([
-  // Gemma 4 31B - Cerebras' first multimodal model (~1,850 tok/s). Free preview (eval-only).
-  {
-    isPreview: true,
-    idPrefix: 'gemma-4-31b',
-    label: 'Gemma 4 31B (Preview)',
-    pubDate: '20260630',
-    description: 'Google Gemma 4 31B on Cerebras - first multimodal model on wafer-scale inference (~1,850 tok/s). Vision (base64 PNG/JPEG, max 5 images / 10MB), function calling, reasoning (off by default, enable via effort). 131K context (65K free tier), 40K max output.',
-    contextWindow: 131072,
-    maxCompletionTokens: 40960,
-    interfaces: [...IF_CHAT_FN, LLM_IF_OAI_Vision, LLM_IF_OAI_Reasoning],
-    parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high'] }, // reasoning off by default
-    ],
-    chatPrice: { input: 0.99, output: 1.49 }, // NOTE: catalog reports 0/0 (preview) but not asserting free for now
-  },
-
   // OpenAI GPT-OSS 120B - flagship open-weight MoE (~3,000 tok/s). Production (GA).
   {
     idPrefix: 'gpt-oss-120b',
@@ -64,28 +48,35 @@ const _knownCerebrasModels = llmsDefineModels<_CerebrasModelDef>()([
     description: 'OpenAI flagship open-weight MoE (120B total, 5.1B active) on Cerebras (~3,000 tok/s). Reasoning (default medium effort) and function calling. 131K context, 40K max output.',
     contextWindow: 131072,
     maxCompletionTokens: 40960,
-    interfaces: [...IF_CHAT_FN, LLM_IF_OAI_Reasoning],
+    interfaces: [...IF_CHAT_FN, LLM_IF_OAI_Reasoning, LLM_IF_OAI_PromptCaching],
     parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high'] }, // reasoning model, no 'none'
+      // 'none' passes schema validation but 400s in the chat template ("Supported values are 'low', 'medium', and 'high'")
+      { paramId: 'llmVndOaiEffort', enumValues: ['low', 'medium', 'high'] },
     ],
-    chatPrice: { input: 0.35, output: 0.75 },
+    // cache: no discount - cached input bills at the standard input rate (rate must still be declared, or cached tokens would price at 0)
+    chatPrice: { input: 0.35, output: 0.75, cache: { read: 0.35 } },
+    benchmark: { cbaElo: 1352 }, // lmarena: gpt-oss-120b
   },
 
-  // Z.ai GLM 4.7 - agentic coding, strong tool use (~1,000 tok/s). Preview.
+  // Qwen 3.8 27B - dense VL model, the public multimodal slot since 2026-09-03 (~1,850 tok/s). Production (GA).
   {
-    isPreview: true,
-    idPrefix: 'zai-glm-4.7',
-    label: 'Z.ai GLM 4.7 (Preview)',
-    pubDate: '20260107', // from catalog 'created' (kept editorial so the non-CSF/DB path has it too)
-    description: 'Z.ai GLM 4.7 (355B) on Cerebras (~1,000 tok/s). Strong agentic coding, advanced reasoning (on by default), superior tool use. 131K context, 40K max output.',
-    contextWindow: 131072,
+    idPrefix: 'qwen-3.8-27b',
+    label: 'Qwen 3.8 27B',
+    pubDate: '20260814', // = alibaba.models.ts 'qwen3.8-27b' (Qwen's open-weights release; Cerebras onboarded it 2026-09-03)
+    description: 'Alibaba Qwen 3.8 27B dense vision-language model on Cerebras (~1,850 tok/s). Vision (base64 PNG/JPEG, max 10 images), function calling, reasoning (on by default at high, off via effort). 131K context (65K free tier), 40K max output.',
+    contextWindow: 131072, // paid-tier window (docs, and a 69K-token prompt is accepted); the catalog row reports the 65,536 free-trial cap
     maxCompletionTokens: 40960,
-    interfaces: [...IF_CHAT_FN, LLM_IF_OAI_Reasoning],
+    interfaces: [...IF_CHAT_FN, LLM_IF_OAI_Vision, LLM_IF_OAI_Reasoning, LLM_IF_OAI_PromptCaching],
     parameterSpecs: [
-      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high'] }, // reasoning on by default
+      // full ladder, all four distinct (hidden-preamble prompt-token fingerprint: none 13 / medium 11 / low 41 / high 53 = unset default)
+      { paramId: 'llmVndOaiEffort', enumValues: ['none', 'low', 'medium', 'high'] },
     ],
-    chatPrice: { input: 2.25, output: 2.75 },
+    // cache: no discount - cached input bills at the standard input rate (rate must still be declared, or cached tokens would price at 0)
+    chatPrice: { input: 0.99, output: 1.49, cache: { read: 0.99 } },
+    benchmark: { cbaElo: 1436 }, // lmarena: qwen3.8-27b
   },
+
+  // retired: 'zai-glm-4.7' (2026-08-17, no replacement), 'gemma-4-31b' (2026-09-03, Dedicated-only -> 'qwen-3.8-27b')
 ]);
 
 
@@ -100,7 +91,7 @@ function _cerebrasApiModelToFallback(model: WireCerebrasModel): KnownModel {
 
   // interfaces: chat is implied; add the rest from advertised capabilities (relaxed - missing => off)
   const interfaces: DModelInterfaceV1[] = [LLM_IF_OAI_Chat];
-  if (caps.vision || model.architecture?.modality?.includes('image')) interfaces.push(LLM_IF_OAI_Vision);
+  if (caps.vision || /image|vision/.test(model.architecture?.modality ?? '')) interfaces.push(LLM_IF_OAI_Vision); // catalog uses e.g. 'text+vision'
   if (caps.function_calling || caps.tools) interfaces.push(LLM_IF_OAI_Fn);
   if (caps.reasoning) interfaces.push(LLM_IF_OAI_Reasoning);
   // NOTE: structured_outputs/json_mode -> LLM_IF_OAI_Json is intentionally omitted (that interface is currently suspended)
@@ -117,6 +108,9 @@ function _cerebrasApiModelToFallback(model: WireCerebrasModel): KnownModel {
   const chatPrice = isFree ? { input: 'free' as const, output: 'free' as const } : { input: inputPerM, output: outputPerM };
 
   const isPreview = !!model.preview;
+  // catalog context or null, never a guess
+  // no '[?]' marker (evaluated 2026-08-14): API-characterized (modality filter + catalog capabilities) - see llmsLabelUncurated
+  const contextWindow = limits.max_context_length || null;
   const label = (model.name || model.id.replaceAll(/[_-]/g, ' ')) + (isPreview ? ' (Preview)' : '');
 
   return {
@@ -124,7 +118,7 @@ function _cerebrasApiModelToFallback(model: WireCerebrasModel): KnownModel {
     isPreview,
     label,
     description: model.description || 'New Cerebras model.',
-    contextWindow: limits.max_context_length || 131072,
+    contextWindow,
     ...(limits.max_completion_tokens ? { maxCompletionTokens: limits.max_completion_tokens } : {}),
     interfaces,
     ...(parameterSpecs.length ? { parameterSpecs } : {}),

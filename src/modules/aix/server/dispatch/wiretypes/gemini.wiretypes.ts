@@ -90,7 +90,8 @@ export namespace GeminiWire_ContentParts {
   const InlineDataPart_schema = z.object({
     inlineData: z.object({
       mimeType: z.union([z.string(), ianaStandardMimeType_schema]),
-      data: z.string(), // base64-encoded string
+      data: z.string().default(''), // base64-encoded string; absent for a 0-byte code-execution file
+      displayName: z.string().optional(), // code-execution output files: the sandbox path, e.g. 'out/report.xlsx'
     }),
   });
 
@@ -158,8 +159,15 @@ export namespace GeminiWire_ContentParts {
   const FileDataPart_schema = z.object({
     fileData: z.object({
       mimeType: z.union([z.string(), ianaStandardMimeType_schema]).optional(),
-      fileUri: z.string(),
+      fileUri: z.string(), // YouTube URL, direct https media URL, or Files-API URI
     }),
+    // video-only sibling of fileData: clipping + frame sampling (live-verified 2026-08-14 on 3.7 Flash:
+    // start/end offsets bill only the slice; fps up-samples, default 1)
+    videoMetadata: z.object({
+      startOffset: z.string().optional(), // duration string, e.g. '5s'
+      endOffset: z.string().optional(),
+      fps: z.number().optional(),
+    }).optional(),
   });
 
   export const ExecutableCodePart_schema = z.object({
@@ -292,6 +300,10 @@ export namespace GeminiWire_ContentParts {
     return { inlineData: { mimeType, data } };
   }
 
+  export function FileDataPart(fileUri: string, mimeType?: string, videoMetadata?: { startOffset?: string, endOffset?: string, fps?: number }): z.infer<typeof FileDataPart_schema> {
+    return { fileData: { ...(mimeType !== undefined ? { mimeType } : {}), fileUri }, ...(videoMetadata !== undefined ? { videoMetadata } : {}) };
+  }
+
   export function FunctionCallPart({ id, name, args }: { id?: string, name: string, args?: Record<string, any> }): z.infer<typeof FunctionCallPart_schema> {
     return { functionCall: { ...(id !== undefined ? { id } : {}), name, ...(args !== undefined ? { args } : {}) } };
   }
@@ -300,12 +312,12 @@ export namespace GeminiWire_ContentParts {
     return { functionResponse: { ...(id !== undefined ? { id } : {}), name, ...(response !== undefined ? { response } : {}) } };
   }
 
-  export function ExecutableCodePart(language: 'PYTHON', code: string): z.infer<typeof ExecutableCodePart_schema> {
-    return { executableCode: { language, code } };
+  export function ExecutableCodePart(language: 'PYTHON', code: string, id?: string): z.infer<typeof ExecutableCodePart_schema> {
+    return { executableCode: { ...(id !== undefined ? { id } : {}), language, code } };
   }
 
-  export function CodeExecutionResultPart(outcome: 'OUTCOME_OK' | 'OUTCOME_FAILED' | 'OUTCOME_DEADLINE_EXCEEDED', output?: string): z.infer<typeof CodeExecutionResultPart_schema> {
-    return { codeExecutionResult: { outcome, output } };
+  export function CodeExecutionResultPart(outcome: 'OUTCOME_OK' | 'OUTCOME_FAILED' | 'OUTCOME_DEADLINE_EXCEEDED', output?: string, id?: string): z.infer<typeof CodeExecutionResultPart_schema> {
+    return { codeExecutionResult: { ...(id !== undefined ? { id } : {}), outcome, output } };
   }
 
 }
@@ -625,6 +637,10 @@ export namespace GeminiWire_API_Generate_Content {
     ]).optional(),
   });
 
+  /** [Gemini] Image generation: the API-wide sets (2026-10-06) - each model accepts a subset, see gemini.models.ts */
+  export const ImageAspectRatio_enum = z.enum(['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1']);
+  export const ImageSize_enum = z.enum(['1K', '2K', '4K']);
+
   const GenerationConfig_schema = z.object({
     /**
      * The set of character sequences (up to 5) that will stop output generation. If specified, the API will stop at the first appearance of a stop sequence.
@@ -664,11 +680,8 @@ export namespace GeminiWire_API_Generate_Content {
     topP: z.number().optional(),
     topK: z.number().int().optional(),
 
-    // [Gemini, 2025-01-23] CoT support - undocumented yet
     thinkingConfig: z.object({
-      /**
-       * [2025-04-17] Used to work with v1alpha API, now it seems to not work in any model/api version combo.
-       */
+      /** Return thought summaries alongside the answer. */
       includeThoughts: z.boolean().optional(),
       /**
        * [Gemini, 2025-04-17] Introduced in Flash-2.5-Preview to set the thinking budget.
@@ -677,23 +690,18 @@ export namespace GeminiWire_API_Generate_Content {
        */
       thinkingBudget: z.int().optional(),
       /**
-       * [Gemini 3, 2025-11-18] Replaces thinkingBudget for Gemini 3 models.
-       * - 'high': Maximum reasoning depth
-       * - 'medium': Balanced reasoning (from Gemini 3 Flash)
-       * - 'low': Minimizes latency and cost
-       * - 'minimal': Quickest responses with minimal reasoning (from Gemini 3 Flash)
-       * - undefined: Dynamic (model decides)
-       * CRITICAL: Cannot use both thinkingLevel and thinkingBudget (400 error)
+       * Gemini 3+ uses levels instead of budgets; supported levels and defaults are model-specific.
+       * Gemini 4 Neon and Hydrogen add 'xhigh' and default to 'high'. Cannot combine with thinkingBudget (400).
        */
-      thinkingLevel: z.enum(['high', 'medium', 'low', 'minimal']).optional(),
+      thinkingLevel: z.enum(['xhigh', 'high', 'medium', 'low', 'minimal']).optional(),
     }).optional(),
 
     // Image generation configuration
     imageConfig: z.object({
       /** Controls the aspect ratio of generated images */
-      aspectRatio: z.enum(['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9', '21:9']).optional(),
+      aspectRatio: ImageAspectRatio_enum.optional(),
       /** [Gemini, 2025-11-20] Controls output resolution */
-      imageSize: z.enum(['1K', '2K', '4K']).optional(),
+      imageSize: ImageSize_enum.optional(),
       /** [Gemini, 2026-03] 4 new fields - Unused yet */
       personGeneration: z.enum(['DONT_ALLOW', 'ALLOW_ADULT', 'ALLOW_ALL']).optional(),
       prominentPeople: z.enum(['PROMINENT_PEOPLE_UNSPECIFIED', 'ALLOW_PROMINENT_PEOPLE', 'BLOCK_PROMINENT_PEOPLE']).optional(),
@@ -723,13 +731,13 @@ export namespace GeminiWire_API_Generate_Content {
     systemInstruction: GeminiWire_Messages.SystemInstruction_schema.optional(),
     generationConfig: GenerationConfig_schema.optional(),
     cachedContent: z.string().optional(),
-    /** (Not useful to us) Configures the logging behavior for a given request. */
+    /** Logs the request to AI Studio Logs (true) or not (false); unset follows the project setting, on by default for paid projects created on or after 2026-10-26. */
     store: z.boolean().optional(),
   });
 
   // Response
 
-  /** Last synced from https://ai.google.dev/api/generate-content#candidate on 2025-10-13 */
+  /** Last synced from https://ai.google.dev/api/generate-content#candidate on 2026-11-05 */
   const FinishReason_enum = z.enum([
     'FINISH_REASON_UNSPECIFIED',  // unused
     'STOP',                       // Natural stop point of the model or provided stop sequence.
@@ -750,6 +758,10 @@ export namespace GeminiWire_API_Generate_Content {
     'UNEXPECTED_TOOL_CALL',       // Model generated a tool call but no tools were enabled in the request.
     'TOO_MANY_TOOL_CALLS',        // Model called too many tools consecutively, thus the system exited execution.
     'MISSING_THOUGHT_SIGNATURE',  // [Gemini 3, 2025-11] Thinking model validation failed - thoughtSignature missing or invalid.
+    'MALFORMED_RESPONSE',         // Finished due to malformed response.
+    'ESCALATION',                 // Request was filtered by an escalation rule.
+    'PUP_LIMITED_DISABLED',       // Token generation stopped because the user account is limited or disabled due to Prohibited Use Policy (PUP) violations.
+    'CONTINUATION',               // Per-request token limit reached, generation not complete; resumable with Candidate.continuationToken (not used).
   ]);
 
   /** A citation to a source for a portion of a specific response. **/
@@ -843,7 +855,7 @@ export namespace GeminiWire_API_Generate_Content {
      * NOTE: see GenerationConfig_schema.candidateCount, which can only be set to 1, so index is supposed to be 0.
      */
     index: z.number()
-      .optional(), // for `1.5-002` models, on Sept 24, 2024, this became optional
+      .optional(), // absent on the extra toolResponse candidates of a TOO_MANY_TOOL_CALLS response (#1286, folded by the parser)
     /**
      * This seems to be equal to 'STOP' on all streaming chunks.
      * In theory: if empty, the model has not stopped generating the tokens.
@@ -917,7 +929,8 @@ export namespace GeminiWire_API_Generate_Content {
 
   const UsageMetadata_schema = z.object({
     // effective prompt size, including tokens in the cached content
-    promptTokenCount: z.number(),
+    promptTokenCount: z.number()
+      .optional(), // [Gemini, 2026-10-30] a prompt blocked before generation comes with `usageMetadata: {}`
 
     // (usually there: missing on first packets, or 'RECITATION' answers) total tokens across all the generated candidates
     candidatesTokenCount: z.number().optional(),
@@ -935,6 +948,9 @@ export namespace GeminiWire_API_Generate_Content {
     // Output parts
     // (optional: only for thinking models - and not in all packets) tokens of thoughts for thinking models
     thoughtsTokenCount: z.number().optional(),
+
+    // served tier: 'standard' | 'flex' | 'priority' | 'batch'
+    serviceTier: z.string().nullish(),
 
     // Modality breakdowns - mostly commented out because we don't want to spend energy parsing them for now (we don't use them)
     promptTokensDetails: z.array(ModalityTokenCount_schema).optional(),
@@ -998,7 +1014,7 @@ export namespace GeminiWire_API_Models_List {
   ]);
 
   export type Model = z.infer<typeof Model_schema>;
-  const Model_schema = z.object({
+  export const Model_schema = z.object({
     name: z.string(),           // The resource name of the Model. Format: models/{model} with a {model} naming convention of: "{baseModelId}-{version}"
     // baseModelId: z.string(),    // [Gemini]: documented as required, but not present! The name of the base model, pass this to the generation request.
     version: z.string(),
@@ -1006,7 +1022,8 @@ export namespace GeminiWire_API_Models_List {
     description: z.string().optional(),
     inputTokenLimit: z.number(),
     outputTokenLimit: z.number(),
-    supportedGenerationMethods: z.array(z.union([Methods_enum, z.string()])), // relaxed with z.union to not break on expansion
+    supportedGenerationMethods: z.array(z.union([Methods_enum, z.string()]))
+      .optional(), // relaxed with z.union to not break on expansion; absent on some non-chat models (2026-12: models/genie-4)
     temperature: z.number().optional(),
     topP: z.number().optional(),
     topK: z.number().int().optional(),
@@ -1016,7 +1033,7 @@ export namespace GeminiWire_API_Models_List {
 
   export type Response = z.infer<typeof Response_schema>;
   export const Response_schema = z.object({
-    models: z.array(Model_schema),
+    models: z.array(z.unknown()), // parsed one by one with Model_schema: a model of a new shape must not fail the whole list
     nextPageToken: z.string().optional(),
   });
 

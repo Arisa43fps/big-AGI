@@ -5,7 +5,7 @@ import type { OpenAIDialects } from '~/modules/llms/server/openai/openai.access'
 import { AixAPI_Model, AixAPIChatGenerate_Request, AixMessages_ChatMessage, AixMessages_SystemMessage, AixParts_DocPart, AixParts_InlineAudioPart, AixParts_MetaInReferenceToPart, AixTools_ToolDefinition, AixTools_ToolsPolicy } from '../../../api/aix.wiretypes';
 import { OpenAIWire_API_Chat_Completions, OpenAIWire_ContentParts, OpenAIWire_Messages } from '../../wiretypes/openai.wiretypes';
 
-import { aixSpillShallFlush, aixSpillSystemToUser, approxDocPart_To_String } from './adapters.common';
+import { AIX_FORCED_TOOLS_HINT_TEXT, AIX_MISSING_TOOL_RESULT_TEXT, aixFnv1aHex, aixSpillShallFlush, aixSpillSystemToUser, approxDocPart_To_String, approxMediaUrlPart_To_String } from './adapters.common';
 
 
 //
@@ -13,7 +13,7 @@ import { aixSpillShallFlush, aixSpillSystemToUser, approxDocPart_To_String } fro
 //
 // - only supports N=1, mainly because the whole ecosystem downstream only supports N=1
 // - not implemented: top_p, parallel_tool_calls, seed (deprecated), stop, user (deprecated -> safety_identifier, prompt_cache_key)
-// - fully ignored at the moment: frequency_penalty, presence_penalty, logit_bias, logprobs, top_logprobs, service_tier
+// - fully ignored at the moment: frequency_penalty, presence_penalty, logit_bias, logprobs, top_logprobs
 // - impedence mismatch: see the notes in the message conversion function for additional decisions, including:
 //   - doc parts embedded as markdown text
 //   - image parts embedded as base64 data URLs
@@ -52,7 +52,7 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
   // [OpenAI] max_tokens is now fully deprecated in favor of max_completion_tokens for all OpenAI models
   const hotFixUseMaxCompletionTokens = openAIDialect === 'openai' || openAIDialect === 'azure';
 
-  // [OpenAI] - o-family and reasoning models: don't support temperature/top_p, use developer role instead of system
+  // [OpenAI] - o-family and reasoning models: strip temperature/top_p (5.2+ take them only at effort 'none'), use developer role instead of system
   const hotFixOpenAIOFamily = (openAIDialect === 'openai' || openAIDialect === 'azure')
     && ['gpt-6', 'gpt-5', 'o4', 'o3', 'o1'].some(_id => model.id === _id || model.id.startsWith(_id + '-') || model.id.startsWith(_id + '.'));
 
@@ -62,6 +62,9 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
 
   // Convert the chat messages to the OpenAI 4-Messages format
   let chatMessages = _toOpenAIMessages(openAIDialect, chatGenerate.systemMessage, chatGenerate.chatSequence, hotFixOpenAIOFamily);
+
+  // Pair every interior tool call with a tool message, or the request is rejected wholesale
+  _fixPairInteriorToolCalls(chatMessages);
 
   // Apply hotfixes
 
@@ -77,6 +80,29 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
   // cache prefixes, so earlier ones are redundant with later ones.
   if (openAIDialect === 'openrouter')
     _capTrailingCacheBreakpoints(chatMessages, 4);
+
+  // Forced tool use ('any') -> tool_choice 'auto' + a steering hint in the system message, where the vendor rejects or mishandles
+  // the forced choice; the hint keeps the call rate of the single-tool callers at forced level (mirrors the native Anthropic adapter).
+  // This one condition drives both the hint and _toOpenAIToolChoice.
+  // [OpenRouter] every model: whether a forced call is accepted depends on the upstream provider, and OR relays its 400
+  //   (Anthropic Fable/Mythos 5.x, Opus 5.5, Sonnet 5.5: 'tool_choice: type "tool" and "any" are not supported for this model.';
+  //   the Muse models served by Meta: 'only "auto" is supported')
+  // [Moonshot, 2026-08-17] 'required' 400s while thinking is on (k2.5/k2.6/k2.7-code, probed); K3 and thinking-off requests accept it
+  // [Mistral, 2026-11-09, hypothesis: forcing constrains the call, not the content before it] 'required' and 'any' are accepted, but
+  //   Small 4 writes the answer as text before the forced call, at times a runaway that hits the token cap before any call;
+  //   'auto' + the hint returns the bare call (forced calls on Ministral 8B and Large 3 are clean)
+  const hotFixForcedToolsAsAuto = chatGenerate.toolsPolicy?.type === 'any' && (
+    openAIDialect === 'openrouter'
+    || openAIDialect === 'mistral'
+    || (openAIDialect === 'moonshot' && model.reasoningEffort !== 'none' && !(model.id === 'k3' || model.id.startsWith('kimi-k3')))
+  );
+  if (hotFixForcedToolsAsAuto && chatGenerate.tools?.length) {
+    const firstMessage = chatMessages[0];
+    if (firstMessage?.role === 'system' && typeof firstMessage.content === 'string')
+      firstMessage.content += '\n\n' + AIX_FORCED_TOOLS_HINT_TEXT;
+    else
+      chatMessages.unshift({ role: 'system', content: AIX_FORCED_TOOLS_HINT_TEXT });
+  }
 
   // [DeepSeek, 2026-04-24] When tools are present and thinking isn't disabled, V4 demands reasoning_content on EVERY assistant message in history
   // Inject '' placeholder where missing; real reasoning is attached by _toOpenAIMessages
@@ -95,7 +121,7 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
     model: model.id,
     messages: chatMessages,
     tools: chatGenerate.tools && _toOpenAITools(chatGenerate.tools, strictToolInvocations),
-    tool_choice: chatGenerate.toolsPolicy && _toOpenAIToolChoice(openAIDialect, chatGenerate.toolsPolicy),
+    tool_choice: chatGenerate.toolsPolicy && _toOpenAIToolChoice(chatGenerate.toolsPolicy, hotFixForcedToolsAsAuto),
     parallel_tool_calls: undefined,
     max_tokens: model.maxTokens !== undefined ? model.maxTokens : undefined,
     ...(model.temperature !== null ? { temperature: model.temperature !== undefined ? model.temperature : undefined } : {}),
@@ -159,40 +185,68 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
   if (model.vndOaiReasoningMode && openAIDialect !== 'openrouter')
     throw new Error('OpenAI Chat Completions API does not support the Reasoning Mode parameter (Responses API only)');
 
+  // [2026-09-03, OpenAI] processing tier (native and OpenRouter - other compatible hosts do not know it)
+  if (model.vndOaiServiceTier && (openAIDialect === 'openai' || openAIDialect === 'openrouter')) {
+    // [2026-09-29] 'ultrafast' is Responses-only on native Chat Completions (400); OpenRouter serves it
+    if (model.vndOaiServiceTier === 'ultrafast' && openAIDialect === 'openai')
+      throw new Error('OpenAI Chat Completions API does not support the Ultrafast service tier (Responses API only)');
+    payload.service_tier = model.vndOaiServiceTier;
+  }
+
   // [OpenAI] Vendor-specific reasoning effort
   const reasoningEffort = model.reasoningEffort; // ?? model.vndOaiReasoningEffort;
   if (reasoningEffort
     && openAIDialect !== 'openrouter' // OpenRouter has its own channeling of this
-    && openAIDialect !== 'deepseek' && openAIDialect !== 'moonshot' && openAIDialect !== 'zai' // MoonShot maps to none->disabled / high->enabled
+    && openAIDialect !== 'deepseek' && openAIDialect !== 'moonshot' && openAIDialect !== 'zai' // these map to thinking enabled/disabled (+ reasoning_effort passthrough) in the block below
     && openAIDialect !== 'alibaba' // Alibaba/Qwen ignores reasoning_effort; uses enable_thinking instead (block below)
+    && openAIDialect !== 'nvidianim' // NVIDIA rejects unknown params and gpt-oss strictly validates reasoning_effort - dedicated block below
     && openAIDialect !== 'perplexity' // Perplexity has its own block below with stricter validation
   ) {
-    // for: 'azure' | 'groq' | 'lmstudio' | 'localai' | 'mistral' | 'openai' | 'togetherai' | 'xai'
+    // for: 'azure' | 'cerebras' | 'cohere' | 'groq' | 'lmstudio' | 'localai' | 'metaai' | 'mistral' | 'modular' | 'openai' | 'sakanaai' | 'togetherai' | 'xai'
+    // [2026-09-22, OpenAI] GPT-6 here: 'max' 400s, and function tools 400 unless effort is 'none' (Sol, Luna) or always (Astra);
+    // the native defs route GPT-6 over Responses, so only compatible hosts land on this path
     payload.reasoning_effort = reasoningEffort;
   }
 
-  // [Moonshot] Kimi K2.5 reasoning effort -> thinking mode (only 'none' and 'high' supported for now)
-  // [Z.ai] GLM thinking mode: binary enabled/disabled (supports GLM-4.5 series and higher) - https://docs.z.ai/guides/capabilities/thinking-mode
-  // [DeepSeek, 2026-04-23] V4 thinking control https://api-docs.deepseek.com/guides/thinking_mode
+  // [Moonshot] Kimi reasoning effort -> thinking mode; Kimi Code 'k3' also honors reasoning_effort low/high/max (probe-verified 2026-07-18: primary K2.5/K2.6 tolerate the extra field, 'kimi-for-coding' ignores it)
+  // [Z.ai] GLM thinking mode: 'none' -> disabled, else enabled - https://docs.z.ai/guides/capabilities/thinking-mode. reasoning_effort rides
+  //   along: honored on GLM-5.2 (none|high|max) and GLM-5.3 (low|high|max, thinking compulsory - 'disabled' 400s), accepted-and-ignored on
+  //   older GLM (live-probed 2026-08-17). Per-model levels are the catalog enumValues, not re-validated here.
+  // [DeepSeek, 2026-04-23] V4 thinking control https://api-docs.deepseek.com/guides/thinking_mode; low/high/max scale the trace
+  //   (on V4 'low' also skipped a hidden agentic preamble; gone on V4.1-Flash, probed 2026-09-12)
   if (reasoningEffort && (openAIDialect === 'deepseek' || openAIDialect === 'moonshot' || openAIDialect === 'zai')) {
-    // [Z.ai, 2026-06-13] reasoning_effort is GLM-5.2 only; other GLM models are binary thinking enabled/disabled - https://docs.z.ai/api-reference/llm/chat-completion
-    const supportsMaxEffort = openAIDialect === 'deepseek' || (openAIDialect === 'zai' && model.id.startsWith('glm-5.2'));
-    const allowedEffort = supportsMaxEffort ? ['none', 'high', 'max'] : ['none', 'high'];
-    if (!allowedEffort.includes(reasoningEffort)) // domain validation
-      throw new Error(`${openAIDialect} only supports reasoning effort ${allowedEffort.join(', ')}, got '${reasoningEffort}'`);
-
     payload.thinking = { type: reasoningEffort !== 'none' ? 'enabled' : 'disabled' };
-
-    // [DeepSeek, 2026-04-23] DeepSeek also supports effort control for reasoning-enabled requests - set it here as it was carved from the reasoningEffort setter before
-    // [Z.ai, 2026-06-13] GLM-5.2 reasoning_effort takes effect only when thinking is enabled (i.e. effort !== 'none')
-    if (supportsMaxEffort && reasoningEffort !== 'none')
+    if (reasoningEffort !== 'none') // effort takes effect only when thinking is enabled
       payload.reasoning_effort = reasoningEffort;
   }
+  // [Z.ai] keep the reasoning_content sent back: without clear_thinking false, earlier turns' reasoning is dropped unread when no thinking block is sent (GLM-5.1, 5.3, 5.3-Flash)
+  if (openAIDialect === 'zai' && payload.thinking?.type !== 'disabled' && payload.messages.some(m => m.role === 'assistant' && m.reasoning_content))
+    payload.thinking = { ...payload.thinking, clear_thinking: false };
 
   // [Alibaba, 2026-06-26] Qwen thinking control via 'enable_thinking' (binary). Verified on compatible-mode for qwen3.x + DashScope-hosted DeepSeek-V4/GLM-5.2.
   // Models exposing this use a `llmVndMiscEffort` spec with enumValues ['none','high'] -> Off/On (unset = Default = vendor default, usually on).
-  if (reasoningEffort && openAIDialect === 'alibaba')
+  // [Alibaba, 2026-08-14] DashScope-hosted DeepSeek also validates + honors 'reasoning_effort' (accepts low|medium|high|xhigh|max,
+  // rejects minimal): live-probed the same 3 template tiers as DeepSeek-direct ({low} < {medium,high,xhigh} < {max}, via the hidden
+  // preamble prompt-token fingerprint; flash-0731 collapses max onto high). We add it only for the beyond-binary values, so
+  // binary-spec models (Qwen etc., enumValues ['none','high']) can never emit it; 'high' == thinking-on default, toggle suffices.
+  if (reasoningEffort && openAIDialect === 'alibaba') {
     payload.enable_thinking = reasoningEffort !== 'none';
+    if (reasoningEffort === 'low' || reasoningEffort === 'max')
+      payload.reasoning_effort = reasoningEffort;
+  }
+
+  // [NVIDIA NIM, 2026-07-25] Two per-model reasoning mechanisms (NVIDIA rejects unknown top-level params, so we must be exact):
+  // - gpt-oss: native `reasoning_effort`, strictly validated to low|medium|high (llmVndOaiEffort spec narrows the UI to these)
+  // - other thinking models (Nemotron 3, etc.): binary toggle via vLLM `chat_template_kwargs` (llmVndMiscEffort ['none','high'];
+  //   the `thinking` inner key is verified on Nemotron 3 and accepted as a no-op template kwarg elsewhere)
+  if (reasoningEffort && openAIDialect === 'nvidianim') {
+    if (model.id.startsWith('openai/gpt-oss')) {
+      if (!['low', 'medium', 'high'].includes(reasoningEffort))
+        throw new Error(`NVIDIA gpt-oss models only support reasoning effort low, medium, high, got '${reasoningEffort}'`);
+      payload.reasoning_effort = reasoningEffort;
+    } else
+      payload.chat_template_kwargs = { thinking: reasoningEffort !== 'none' };
+  }
 
 
   // [OpenAI, 2026-02-04] Verbosity control - official OpenAI parameter (low/medium/high, default: medium)
@@ -207,6 +261,15 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
   const hasCustomTools = chatGenerate.tools?.some(t => t.type === 'function_call');
   const hasRestrictivePolicy = chatGenerate.toolsPolicy?.type === 'any' /* || chatGenerate.toolsPolicy?.type === 'function_call' - DISABLED 2026-07-17, see ToolsPolicy_schema */;
   const skipWebSearchDueToCustomTools = hasCustomTools && hasRestrictivePolicy;
+
+  // [DeepSeek, 2026-07-31] Forced tool calls 400 while thinking is on ("Thinking mode does not support this
+  // tool_choice", both v4 models), and thinking is the vendor default, so the default path fails outright. We disable
+  // thinking rather than downgrade to 'auto': the callers that force a tool need a parseable call, not prose. Only
+  // internal utility calls set a restrictive policy, so a user's own chat turn never loses reasoning here.
+  if (openAIDialect === 'deepseek' && hasRestrictivePolicy) {
+    payload.thinking = { type: 'disabled' };
+    delete payload.reasoning_effort;
+  }
 
   // Hosted tools
   // [OpenAI] Vendor-specific web search context and/or geolocation
@@ -232,14 +295,46 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
     _fixVndOaiRestoreMarkdown_Inline(payload);
 
 
-  // [OpenRouter] Vendor-specific web search (native or Exa)
-  if (openAIDialect === 'openrouter' && model.vndOrtWebSearch === 'auto')
-    payload.plugins = [...(payload.plugins || []), {
-      id: 'web',
-      // engine is optional - when undefined, OpenRouter uses native for supported models, falls back to Exa
-      // max_results: 5, // could be configurable in the future
-      // search_prompt: undefined, // could be configurable in the future
-    }];
+  // [OpenRouter, 2026-09-08] Web search and fetch as OpenRouter server tools, or the legacy 'web' plugin where the
+  // client asked for it (endpoints without tool support). Wire facts: aix.wiretypes.openrouter.ts
+  if (openAIDialect === 'openrouter') {
+    const ortSearch = model.vndOrtWebSearch;
+    if (ortSearch?.via === 'plugin')
+      payload.plugins = [...(payload.plugins || []), { id: 'web' }];
+    else if (!skipWebSearchDueToCustomTools) {
+      const ortTools: NonNullable<TRequest['tools']> = [];
+
+      if (ortSearch)
+        ortTools.push({
+          type: 'openrouter:web_search',
+          parameters: {
+            engine: ortSearch.engine,
+            mode: ortSearch.mode,
+            max_results: ortSearch.maxResults,
+            max_uses: ortSearch.maxUses,
+            max_total_results: ortSearch.maxTotalResults,
+            search_context_size: ortSearch.contextSize,
+            max_characters: ortSearch.maxCharacters,
+          },
+        });
+
+      if (model.vndOrtWebFetch)
+        ortTools.push({
+          type: 'openrouter:web_fetch',
+          parameters: {
+            engine: model.vndOrtWebFetch.engine,
+            max_uses: model.vndOrtWebFetch.maxUses,
+            max_content_tokens: model.vndOrtWebFetch.maxContentTokens,
+          },
+        });
+
+      if (ortTools.length) {
+        payload.tools = [...(payload.tools || []), ...ortTools];
+        if (model.vndOrtMaxToolCalls !== undefined)
+          payload.max_tool_calls = model.vndOrtMaxToolCalls;
+      }
+    }
+  }
 
 
   // [OpenRouter, 2026-07-11] Sticky client session id: WE mint this (OpenRouter does not issue session ids) and send it
@@ -247,7 +342,7 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
   // keeps prompt-cache hits alive: caches don't transfer across providers. The affinity id (conversationId/rayId/...) is
   // hashed to avoid shipping internal ids upstream; a 32-bit collision only means two contexts share affinity, harmless.
   if (openAIDialect === 'openrouter' && orSendStickyClientSessionId && sessionAffinityId)
-    payload.session_id = 'bagi-' + _fnv1aHex(sessionAffinityId);
+    payload.session_id = 'bagi-' + aixFnv1aHex(sessionAffinityId);
 
 
   // [Moonshot] Kimi's $web_search builtin function
@@ -289,10 +384,14 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
     if (isTunneledAnt) {
       // Effort -> OpenRouter verbosity -> Anthropic upstream output_config.effort
       // OR verbosity supports low/medium/high/xhigh/max (2026-04-16). 'none'/'minimal' are OpenAI-only.
-      const antEffort = model.reasoningEffort; // ?? model.vndAntEffort;
+      const antThinkingOff = model.vndAntThinkingBudget === null;
+      let antEffort = model.reasoningEffort; // ?? model.vndAntEffort;
       if (antEffort) {
         if (antEffort === 'none' || antEffort === 'minimal') // domain validation
           throw new Error(`OpenRouter->Anthropic API does not support '${antEffort}' reasoning effort`);
+        // [2026-09-23, probed via OR] Opus 5 with thinking off accepts effort <= 'high' only (xhigh/max -> upstream 400) - clamp
+        if (antThinkingOff && (antEffort === 'xhigh' || antEffort === 'max'))
+          antEffort = 'high';
         payload.verbosity = antEffort;
       }
 
@@ -300,14 +399,16 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
       // vndAntThinkingBudget's presence indicates a user preference:
       // - 'adaptive': adaptive thinking (4.6+) - reasoning enabled, no explicit budget
       // - a number: explicit token budget (1024-32000)
-      // - null: disable thinking (don't set reasoning field)
+      // - null: thinking off - explicit `enabled: false`; omitting the field lets on-by-default models (Opus 5) think (probed 2026-09-23)
+      // - undefined: no preference (field omitted, the model's default)
       if (model.vndAntThinkingBudget === 'adaptive') {
         payload.reasoning = { enabled: true };
         delete payload.temperature;
       } else if (typeof model.vndAntThinkingBudget === 'number') {
         payload.reasoning = { enabled: true, max_tokens: model.vndAntThinkingBudget };
         delete payload.temperature;
-      } else /* null or undefined */ {
+      } else if (antThinkingOff) {
+        payload.reasoning = { enabled: false };
         // NOTE: with thinking disabled (null), we can still use temperature, so we don't delete it
         //       see the note on llms.parameters.ts: 'llmVndAntThinkingBudget'
       }
@@ -319,7 +420,7 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
       } else {
         const gemEffort = model.reasoningEffort; // ?? model.vndGeminiThinkingLevel;
         if (gemEffort) {
-          if (gemEffort === 'none' || gemEffort === 'xhigh' || gemEffort === 'max') // domain validation
+          if (gemEffort === 'none' || gemEffort === 'max') // domain validation
             throw new Error(`OpenRouter->Gemini API does not support '${gemEffort}' reasoning effort`);
           payload.reasoning = { enabled: true, effort: gemEffort };
         }
@@ -354,6 +455,11 @@ export function aixToOpenAIChatCompletions(openAIDialect: OpenAIDialects, model:
 
   // [OpenAI] o-family/reasoning models: remove temperature and top_p controls
   if (hotFixOpenAIOFamily)
+    payload = _fixRemoveTemperatureAndTopP(payload);
+
+  // [DeepSeek, 2026-07-31] thinking mode silently ignores temperature/top_p - drop them instead of sending inert
+  // fields. After the tools block, which may have turned thinking off; when off they work normally and are kept.
+  if (openAIDialect === 'deepseek' && payload.thinking?.type !== 'disabled')
     payload = _fixRemoveTemperatureAndTopP(payload);
 
   if (hotFixRemoveStreamOptions)
@@ -425,8 +531,46 @@ function _fixAlternateUserAssistantRoles(chatMessages: TRequestMessages): TReque
   }, [] as TRequestMessages);
 }
 
+/**
+ * Anti-wedge: an assistant `tool_calls` entry with no `tool` message answering its id is a 400
+ * ("An assistant message with 'tool_calls' must be followed by tool messages responding to each
+ * tool_call_id") that rejects the whole request. The orphan lives in stored history (a run that
+ * failed/aborted before the tool ran, or a tool no client processor claimed), so every later turn
+ * replays it and gets the same 400 - the conversation is bricked until the message is deleted.
+ *
+ * Synthesizes the stub prescribed in kb/modules/AIX-stateless-roundtrip-retention.md (cat-1), which
+ * also retro-heals conversations already poisoned in users' stores. No-op when well-formed.
+ * The LAST message is skipped: a trailing tool call is the in-flight call of an agentic loop.
+ */
+function _fixPairInteriorToolCalls(chatMessages: TRequestMessages): void {
+  for (let i = 0; i < chatMessages.length - 1; i++) {
+    const message = chatMessages[i];
+    if (message.role !== 'assistant' || !message.tool_calls?.length) continue;
+
+    // the results are the run of 'tool' messages right after this assistant message
+    const answeredIds = new Set<string>();
+    let insertAt = i + 1;
+    for (; insertAt < chatMessages.length; insertAt++) {
+      const next = chatMessages[insertAt];
+      if (next.role !== 'tool') break;
+      answeredIds.add(next.tool_call_id);
+    }
+
+    const orphanIds = message.tool_calls.map(tc => tc.id).filter(id => !answeredIds.has(id));
+    if (!orphanIds.length) continue;
+
+    // append to the existing run, in tool_calls order, so all results stay contiguous after the call
+    console.log(`[OpenAI] Pairing ${orphanIds.length} orphan tool call(s) with a placeholder tool message (messages.${i})`);
+    chatMessages.splice(insertAt, 0, ...orphanIds.map(id => OpenAIWire_Messages.ToolMessage(id, AIX_MISSING_TOOL_RESULT_TEXT)));
+  }
+}
+
 function _fixRemoveEmptyMessages(chatMessages: TRequestMessages): TRequestMessages {
   return chatMessages.filter(message => {
+    // never drop protocol-bearing messages: tool_calls-only assistant messages have content:null,
+    // and each tool message pairs with a tool_call_id - removing either side orphans the other ("tool_call_id ... is not found")
+    if (message.role === 'assistant' && message.tool_calls?.length) return true;
+    if (message.role === 'tool') return true;
     const c = message.content;
     if (c === null || c === '') return false;
     if (typeof c === 'string' && !c.trim()) return false; // whitespace-only (e.g. '\n\n' from Anthropic)
@@ -500,7 +644,11 @@ function _fixVndOaiRestoreMarkdown_Inline(payload: TRequest) {
 function _toOpenAIMessages(openAIDialect: OpenAIDialects, systemMessage: AixMessages_SystemMessage | null, chatSequence: AixMessages_ChatMessage[], hotFixOpenAIo1Family: boolean): TRequestMessages {
 
   // [DeepSeek, 2026-04-24] V4 thinking-by-default - reasoning_content must round-trip on tool-call turns; payload is the 'ma' part's aText (unlike Gemini/OpenAI-Responses which carry opaque handles).
+  // [Moonshot] no echo needed: K3 (also thinking-by-default) accepts tool-call turns without reasoning_content (probe-verified 2026-07-18)
   const echoDeepseekReasoning = openAIDialect === 'deepseek';
+  // [Z.ai] Preserved Thinking (https://docs.z.ai/guides/capabilities/thinking-mode): each step's reasoning_content goes back unmodified on the
+  //   assistant message that follows it; which turns still carry reasoning is the app's thinking policy (chatThinkingPolicy)
+  const echoZaiReasoning = openAIDialect === 'zai';
 
   // [OpenRouter, 2026-07-10] OR translates Anthropic-style ephemeral breakpoints for paid-cache-write
   // providers where breakpoints control caching (Anthropic, Qwen). The client strips the hints for models
@@ -601,9 +749,22 @@ function _toOpenAIMessages(openAIDialect: OpenAIDialects, systemMessage: AixMess
               allowAppend = true;
               break;
 
+            case 'media_url':
+              // URL-referenced video: OpenRouter has a native 'video_url' extension (provider-dependent:
+              // YouTube only reaches AI-Studio-served Gemini) - all other dialects: honest text degradation
+              const mediaRefContentPart = openAIDialect === 'openrouter'
+                ? OpenAIWire_ContentParts.OpenRouter_VideoUrlContentPart(part.url)
+                : OpenAIWire_ContentParts.TextContentPart(approxMediaUrlPart_To_String(part));
+              if (allowAppend && currentMessage?.role === 'user' && Array.isArray(currentMessage.content))
+                currentMessage.content.push(mediaRefContentPart);
+              else
+                chatMessages.push({ role: 'user', content: mediaRefContentPart.type === 'text' && !hotFixPreferArrayUserContent ? mediaRefContentPart.text : [mediaRefContentPart] });
+              allowAppend = true;
+              break;
+
             case 'meta_cache_control':
               if (emitCacheBreakpoints)
-                _stampTrailingCacheBreakpoint(currentMessage);
+                _stampTrailingCacheBreakpoint(chatMessages);
               break;
 
             case 'meta_in_reference_to':
@@ -624,8 +785,15 @@ function _toOpenAIMessages(openAIDialect: OpenAIDialects, systemMessage: AixMess
         break;
 
       case 'model':
-        // Accumulate 'ma' reasoning text across this turn; echoed below onto the assistant message if it carries tool_calls (DeepSeek only).
+        // Accumulate 'ma' reasoning text across this turn; DeepSeek: echoed below onto the assistant message if it carries tool_calls;
+        // Z.ai: attached to the next assistant message as it is built, then reset (a trailing reasoning with no message after it is not sent)
         let pendingReasoningText = '';
+        const attachZaiReasoning = () => {
+          const m = chatMessages[chatMessages.length - 1];
+          if (!echoZaiReasoning || !pendingReasoningText || m?.role !== 'assistant') return;
+          m.reasoning_content = (m.reasoning_content ?? '') + pendingReasoningText;
+          pendingReasoningText = '';
+        };
         for (const part of parts) {
           const currentMessage = chatMessages[chatMessages.length - 1];
           switch (part.pt) {
@@ -633,6 +801,7 @@ function _toOpenAIMessages(openAIDialect: OpenAIDialects, systemMessage: AixMess
             case 'text':
               // create a new OpenAIWire_AssistantMessage
               chatMessages.push({ role: 'assistant', content: part.text });
+              attachZaiReasoning();
               break;
 
             case 'inline_audio':
@@ -680,10 +849,11 @@ function _toOpenAIMessages(openAIDialect: OpenAIDialects, systemMessage: AixMess
               let toolCallPart;
               switch (invocation.type) {
                 case 'function_call':
-                  toolCallPart = OpenAIWire_ContentParts.PredictedFunctionCall(part.id, invocation.name, invocation.args || '');
+                  toolCallPart = OpenAIWire_ContentParts.PredictedFunctionCall(aixOpenAICallId(part.id), invocation.name, invocation.args || '');
                   break;
                 case 'code_execution':
-                  toolCallPart = OpenAIWire_ContentParts.PredictedFunctionCall(part.id, 'execute_code' /* suboptimal */, invocation.code || '');
+                  // JSON object arguments, as in every adapter: raw code 400s behind OpenRouter on Anthropic ("Input should be an object")
+                  toolCallPart = OpenAIWire_ContentParts.PredictedFunctionCall(aixOpenAICallId(part.id), 'execute_code' /* suboptimal */, JSON.stringify({ code: invocation.code || '' }));
                   break;
                 default:
                   const _exhaustiveCheck: never = invocation;
@@ -698,25 +868,26 @@ function _toOpenAIMessages(openAIDialect: OpenAIDialects, systemMessage: AixMess
                   currentMessage.tool_calls.push(toolCallPart);
               } else
                 chatMessages.push({ role: 'assistant', content: null, tool_calls: [toolCallPart] });
+              attachZaiReasoning();
               break;
 
             case 'ma':
-              // [DeepSeek only] accumulate reasoning text for the echo-back below. Other dialects ignore 'ma' (reasoning continuity flows via _vnd opaque handles, not via this adapter).
-              if (echoDeepseekReasoning && part.aType === 'reasoning' && part.aText)
+              // [DeepSeek, Z.ai] accumulate reasoning text for the echo-back. Other dialects ignore 'ma' (reasoning continuity flows via _vnd opaque handles, not via this adapter).
+              if ((echoDeepseekReasoning || echoZaiReasoning) && part.aType === 'reasoning' && part.aText)
                 pendingReasoningText += part.aText;
               break;
 
             case 'tool_response':
               const toolErrorPrefix = part.error ? (typeof part.error === 'string' ? `[ERROR] ${part.error} - ` : '[ERROR] ') : '';
               if (part.response.type === 'function_call' || part.response.type === 'code_execution')
-                chatMessages.push(OpenAIWire_Messages.ToolMessage(part.id, toolErrorPrefix + part.response.result));
+                chatMessages.push(OpenAIWire_Messages.ToolMessage(aixOpenAICallId(part.id), toolErrorPrefix + part.response.result));
               else
                 throw new Error(`Unsupported tool response type in Model message: ${(part as any).pt}`);
               break;
 
             case 'meta_cache_control':
               if (emitCacheBreakpoints)
-                _stampTrailingCacheBreakpoint(currentMessage);
+                _stampTrailingCacheBreakpoint(chatMessages);
               break;
 
             default:
@@ -746,39 +917,39 @@ function _toOpenAIMessages(openAIDialect: OpenAIDialects, systemMessage: AixMess
 
 /**
  * [OpenRouter, 2026-07-10] Anthropic-style prompt caching: stamp an ephemeral breakpoint on the trailing
- * text part of the message assembled so far. Text parts only (per OR docs - images can't carry breakpoints),
+ * text part of the messages assembled so far. Text parts only (per OR docs - images can't carry breakpoints),
  * coercing string content to the array form, which is the only shape that can carry cache_control.
+ *
+ * Walks back across messages when the last one has no stampable text (image-only user messages,
+ * tool-calls-only assistant messages, meta-ref system messages): prompt caching is prefix-based, so
+ * stamping one block earlier still caches everything before it, which beats dropping the breakpoint.
  */
-function _stampTrailingCacheBreakpoint(message: TRequestMessages[number] | undefined): void {
+function _stampTrailingCacheBreakpoint(chatMessages: TRequestMessages): void {
 
-  if (!message || (message.role !== 'user' && message.role !== 'assistant'))
-    return console.warn('AIX: OpenAI-dispatch: cache breakpoint without a user/assistant message to attach to');
+  for (let m = chatMessages.length - 1; m >= 0; m--) {
+    const message = chatMessages[m];
 
-  // tool-calls-only assistant message: no content block to carry the breakpoint
-  if (message.content === null)
-    return console.warn('AIX: OpenAI-dispatch: cache breakpoint on a message without content');
+    // only user/assistant messages carry breakpoints (skips tool results and meta-ref system messages)
+    if (message.role !== 'user' && message.role !== 'assistant')
+      continue;
 
-  const contentParts = typeof message.content === 'string' ? [OpenAIWire_ContentParts.TextContentPart(message.content)] : message.content;
-  message.content = contentParts;
+    // tool-calls-only assistant message: no content block to carry the breakpoint
+    if (message.content === null)
+      continue;
 
-  for (let i = contentParts.length - 1; i >= 0; i--) {
-    const contentPart = contentParts[i];
-    if (contentPart.type === 'text') {
-      contentPart.cache_control = { type: 'ephemeral' };
-      return;
+    const contentParts = typeof message.content === 'string' ? [OpenAIWire_ContentParts.TextContentPart(message.content)] : message.content;
+
+    for (let i = contentParts.length - 1; i >= 0; i--) {
+      const contentPart = contentParts[i];
+      if (contentPart.type === 'text') {
+        message.content = contentParts;
+        contentPart.cache_control = { type: 'ephemeral' };
+        return;
+      }
     }
   }
-  console.warn('AIX: OpenAI-dispatch: cache breakpoint on a message without text parts');
-}
 
-/** FNV-1a 32-bit hex digest - tiny, deterministic, edge-safe; used to mint the OpenRouter sticky client session id. */
-function _fnv1aHex(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
+  console.warn('AIX: OpenAI-dispatch: cache breakpoint with no stampable text part in any preceding message');
 }
 
 /** Enforce the Anthropic 4-breakpoint API limit by un-stamping the earliest (prefix-redundant) breakpoints. */
@@ -826,24 +997,18 @@ function _toOpenAITools(itds: AixTools_ToolDefinition[], strictToolInvocations: 
   });
 }
 
-function _toOpenAIToolChoice(openAIDialect: OpenAIDialects, itp: AixTools_ToolsPolicy): NonNullable<TRequest['tool_choice']> {
-  // [Mistral] - supports 'auto', 'none', 'any'
-  if (openAIDialect === 'mistral' && itp.type !== 'auto') {
-    // Note: we tried adding the 'any' model, but don't feel comfortable with altering our good parsers
-    // to allow for Mistral's deviation from the de-facto norm set by the OpenAI protocol.
-    throw new Error('We only support automatic tool selection for Mistral models');
-  }
-
+function _toOpenAIToolChoice(itp: AixTools_ToolsPolicy, forcedAsAuto: boolean): NonNullable<TRequest['tool_choice']> {
   // NOTE: OpenAI has an additional policy 'none', which we don't have as it behaves like passing no tools at all.
   //       Passing no tools is mandated instead of 'none'.
   switch (itp.type) {
     case 'auto':
       return 'auto';
     case 'any':
-      return 'required';
+      // 'auto' where the vendor rejects or mishandles a forced call; the system message then carries the steering hint (hotFixForcedToolsAsAuto)
+      return forcedAsAuto ? 'auto' : 'required';
     // DISABLED 2026-07-17 - forced named tool, see ToolsPolicy_schema. [Moonshot] probe-verified: named tool_choice
     // 400s ("tool_choice 'specified' is incompatible with thinking enabled") on all thinking-mode Kimi requests -
-    // always, on the K2.7-code/K3 always-thinking models; 'required' ('any') works.
+    // always, on the K2.7-code/K3 always-thinking models (re-probed 2026-08-17).
     // case 'function_call':
     //   return { type: 'function' as const, function: { name: itp.function_call.name } };
   }
@@ -902,6 +1067,16 @@ export function aixDocPart_to_OpenAITextContent(part: AixParts_DocPart): OpenAIW
 
 export function aixTexts_to_OpenAIInstructionText(texts: string[]): string {
   return texts.join(approxSystemMessageJoiner);
+}
+
+/** Longest tool call or item id OpenAI accepts, on Responses and Chat Completions alike (OpenRouter forwards it); longer 400s (2026-10-06) */
+export const AIX_OPENAI_MAX_ID_LENGTH = 64;
+
+/** A tool call id OpenAI accepts: the stored one when it fits, else a stable short one - a call and its result map to the same.
+ * Only foreign ids are ever rewritten: vendors' own call ids fit (29-53 chars measured on OpenAI, Meta AI, Sakana, xAI, DeepSeek),
+ * so same-vendor replay stays byte-exact. The long ones are xAI code cells (83 chars), replayed to xAI by its own adapter. */
+export function aixOpenAICallId(id: string): string {
+  return id.length > 0 && id.length <= AIX_OPENAI_MAX_ID_LENGTH ? id : 'aix_' + aixFnv1aHex(id);
 }
 
 

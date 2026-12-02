@@ -8,10 +8,12 @@
  */
 
 import { AudioAutoPlayer } from '~/common/util/audio/AudioAutoPlayer';
+import { addSnackbar } from '~/common/components/snackbar/useSnackbarsStore';
+import { ellipsizeEnd } from '~/common/util/textUtils';
 import { useUIPreferencesStore } from '~/common/stores/store-ui';
 
 import type { DSpeexEngineAny, SpeexSpeakTextOptions, SpeexSpeakTextResult, SpeexSynthesizeOptions, SpeexSynthesizeResult, SpeexVoiceSelector } from './speex.types';
-import { speexFindEngineById, speexFindGlobalEngine, speexFindValidEngineByType } from './store-module-speex';
+import { speexEngineShutdown, speexFindEngineById, speexFindGlobalEngine, speexFindValidEngineByType, useSpeexStore } from './store-module-speex';
 import { speex_splitTextIntoChunks, speex_textApplyCharLimit, speex_textCleanupUnspoken, speex_textStripMarkdown } from './speex.processing';
 
 import { SPEEX_DEBUG } from './speex.config';
@@ -132,6 +134,33 @@ export async function speakText(
 
 
 /**
+ * Surfaces a speech failure to the user, carrying the vendor's own reason.
+ *
+ * Speech is a side channel with no visual result, so a failed synthesis (drained key, wrong-vendor key,
+ * unreachable host) is indistinguishable from a dead button unless we say something. Callers that have a
+ * better reaction available (e.g. opening voice preferences for an unconfigured engine) handle that case
+ * themselves and pass the rest here.
+ *
+ * Silent by design: successes, aborts/preemptions (normal), deliberate playback-disabled, and results
+ * without a reason to show (e.g. the user pressed stop mid-playback).
+ *
+ * @returns true if a message was shown
+ */
+export function speakTextSurfaceFailure(result: SpeexSpeakTextResult, snackbarKey: string): boolean {
+  if (result.success || result.aborted || !result.errorText || result.errorType === 'tts-playback-disabled')
+    return false;
+
+  addSnackbar({
+    key: snackbarKey,
+    message: 'Speech failed: ' + ellipsizeEnd(result.errorText, 200),
+    type: 'issue',
+    overrides: { autoHideDuration: 8000 }, // visible, but not sticky: repeated failures must not pile up modal-like
+  });
+  return true;
+}
+
+
+/**
  * Handle returned by speakTextWithHandle() for controlled playback.
  * Allows waiting for playback completion and stopping mid-playback.
  */
@@ -200,6 +229,7 @@ function _speakRawText_withHandle(
   switch (effectiveEngine.vendorType) {
     // RPC providers: route through speex.router RPC
     case 'elevenlabs':
+    case 'gemini':
     case 'inworld':
     case 'openai':
     case 'localai': {
@@ -289,7 +319,7 @@ function _engineFromSelector(selector: SpeexVoiceSelector): DSpeexEngineAny | nu
     // A. most specific selector: engineId
     if ('engineId' in selector && selector.engineId) {
       const engine = speexFindEngineById(selector.engineId, false /* force through */);
-      if (engine) return engine;
+      if (engine && !speexEngineShutdown(engine)?.isPast) return engine;
     }
 
     // B. voice.dialect - find first matching engine that's probably valid
@@ -299,8 +329,10 @@ function _engineFromSelector(selector: SpeexVoiceSelector): DSpeexEngineAny | nu
     }
   }
 
-  // C. fall back to global engine (active or priority-ranked)
-  return speexFindGlobalEngine();
+  // C. fall back to global engine (active or priority-ranked) - a pinned engine whose vendor shut down yields to the ranking
+  const globalEngine = speexFindGlobalEngine();
+  if (!globalEngine || !speexEngineShutdown(globalEngine)?.isPast) return globalEngine;
+  return speexFindGlobalEngine({ ...useSpeexStore.getState(), activeEngineId: null });
 }
 
 function _engineApplyVoiceOverride(engine: DSpeexEngineAny, selector: SpeexVoiceSelector): DSpeexEngineAny {

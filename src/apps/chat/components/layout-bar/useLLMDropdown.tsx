@@ -3,9 +3,9 @@ import * as React from 'react';
 import { Box, IconButton, ListItemButton, ListItemDecorator } from '@mui/joy';
 import ArrowForwardRoundedIcon from '@mui/icons-material/ArrowForwardRounded';
 import BuildCircleIcon from '@mui/icons-material/BuildCircle';
-import SettingsIcon from '@mui/icons-material/Settings';
 
 import { findModelVendor } from '~/modules/llms/vendors/vendors.registry';
+import { openModelsForLLM } from '~/modules/llms/llms.optima';
 
 import type { DModelsServiceId } from '~/common/stores/llms/llms.service.types';
 import { DLLM, DLLMId, getLLMLabel, isLLMVisible } from '~/common/stores/llms/llms.types';
@@ -13,10 +13,11 @@ import { DebouncedInputMemo } from '~/common/components/DebouncedInput';
 import { GoodTooltip } from '~/common/components/GoodTooltip';
 import { KeyStroke } from '~/common/components/KeyStroke';
 import { OptimaBarControlMethods, OptimaBarDropdownMemo, OptimaDropdownItems } from '~/common/layout/optima/bar/OptimaBarDropdown';
+import { PhGearSixIcon } from '~/common/components/icons/phosphor/PhGearSixIcon';
 import { findModelsServiceOrNull } from '~/common/stores/llms/store-llms';
 import { isDeepEqual } from '~/common/util/hooks/useDeep';
-import { sortLLMsByServiceLabel } from '~/common/stores/llms/components/llms.dropdown.utils';
-import { optimaActions, optimaOpenModels } from '~/common/layout/optima/useOptima';
+import { filterLLMsForDropdown, sortLLMsByServiceLabel } from '~/common/stores/llms/components/llms.dropdown.utils';
+import { optimaActions } from '~/common/layout/optima/useOptima';
 import { useAllLLMs } from '~/common/stores/llms/hooks/useAllLLMs';
 import { setPrimaryChatModelId, useModelDomain } from '~/common/stores/llms/hooks/useModelDomain';
 import { useUIComplexityMode } from '~/common/stores/store-ui';
@@ -60,18 +61,7 @@ function LLMDropdown(props: {
     let prevServiceId: DModelsServiceId | null = null;
     let sepCount = 0;
 
-    const lcFilterString = filterString?.toLowerCase();
-    const filteredLLMs = llms.filter(llm => {
-      if (chatLlmId && llm.id === chatLlmId)
-        return true;
-
-      // filter-out models that don't contain the search string
-      if (lcFilterString && !getLLMLabel(llm).toLowerCase().includes(lcFilterString))
-        return false;
-
-      // filter-out hidden models from the dropdown
-      return lcFilterString ? true : isLLMVisible(llm);
-    });
+    const filteredLLMs = filterLLMsForDropdown(llms, { currentModelId: chatLlmId, searchString: filterString });
 
     // sort by service label so vendor groups appear alphabetically (groups remain contiguous because sort is stable on equal keys)
     const sortedLLMs = sortLLMsByServiceLabel(filteredLLMs);
@@ -127,17 +117,17 @@ function LLMDropdown(props: {
       </Box>
     }>
       <IconButton
-        variant='outlined' color='neutral'
+        size='sm'
         onClick={handleOpenLLMOptions}
         sx={{
           ml: 'auto',
           // mr: -0.5,
           my: '-0.25rem' /* absorb the menuItem padding */,
-          backgroundColor: 'background.surface',
+          backgroundColor: 'background.popup',
           boxShadow: 'xs',
         }}
       >
-        <SettingsIcon sx={{ fontSize: 'xl' }} />
+        <PhGearSixIcon />
       </IconButton>
     </GoodTooltip>
   ), [handleOpenLLMOptions]);
@@ -148,7 +138,7 @@ function LLMDropdown(props: {
     !showFilter ? undefined : (
       <Box sx={{ p: 1 }}>
         <DebouncedInputMemo
-          aggressiveRefocus
+          retainFocus
           debounceTimeout={300}
           onDebounce={setfilterString}
           placeholder={`Search ${llmsCount} models...`}
@@ -182,7 +172,7 @@ function LLMDropdown(props: {
     {/*  </ListItemButton>*/}
     {/*)}*/}
 
-    <ListItemButton key='menu-llms' onClick={optimaOpenModels} sx={{ backgroundColor: 'background.surface', py: 'calc(2 * var(--ListDivider-gap))' }}>
+    <ListItemButton key='menu-llms' onClick={() => openModelsForLLM(chatLlmId)} sx={{ backgroundColor: 'background.surface', py: 'calc(2 * var(--ListDivider-gap))' }}>
       <ListItemDecorator>{!hasDropdownOptions ? '⚠️' : <BuildCircleIcon color='success' />}</ListItemDecorator>
       <Box sx={{ flexGrow: 1, display: 'flex', justifyContent: 'space-between', gap: 1, alignItems: 'center' }}>
         {!hasDropdownOptions ? 'Add Models' : 'Models'}
@@ -193,7 +183,7 @@ function LLMDropdown(props: {
       </Box>
     </ListItemButton>
 
-  </>, [hasDropdownOptions]);
+  </>, [chatLlmId, hasDropdownOptions]);
 
 
   return (

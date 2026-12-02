@@ -1,5 +1,6 @@
 import { isBrowser } from '~/common/util/pwaUtils';
 import { logger } from '~/common/logger';
+import { netStateIsBrowserOffline } from '~/common/util/netstate';
 
 
 /**
@@ -9,6 +10,7 @@ export function setupClientFetchErrorsLogging(): () => void {
   if (!isBrowser) return () => { /* no-op */
   };
 
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- kept detached to restore it as-is; called below with the caller's `this`
   const originalFetch = window.fetch;
 
   window.fetch = async function wrappedFetch(input, init) {
@@ -38,7 +40,7 @@ export function setupClientFetchErrorsLogging(): () => void {
           // example action - shall open connection troubleshooting panel or check connection
           label: 'Check Connection',
           handler: async () => {
-            if (navigator.onLine)
+            if (!netStateIsBrowserOffline())
               logger.info('Device appears to be online. Issue might be server-related.');
             else
               logger.warn('Device is offline. Please check your internet connection.');
@@ -51,6 +53,7 @@ export function setupClientFetchErrorsLogging(): () => void {
   };
 
   // cleanup function
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- identity check only, never called
   const justWrappedFetch = window.fetch;
   return () => {
     if (window.fetch === justWrappedFetch)

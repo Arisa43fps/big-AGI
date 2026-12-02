@@ -7,21 +7,13 @@ import { GoodTooltip } from '~/common/components/GoodTooltip';
 import { Link } from '~/common/components/Link';
 
 import { ArceeAIIcon } from '~/common/components/icons/vendors/ArceeAIIcon';
+import { BasetenIcon } from '~/common/components/icons/vendors/BasetenIcon';
 import { ChutesAIIcon } from '~/common/components/icons/vendors/ChutesAIIcon';
 import { FireworksAIIcon } from '~/common/components/icons/vendors/FireworksAIIcon';
 import { CloudflareIcon } from '~/common/components/icons/vendors/CloudflareIcon';
-import { HeliconeIcon } from '~/common/components/icons/vendors/HeliconeIcon';
 import { MiniMaxIcon } from '~/common/components/icons/vendors/MiniMaxIcon';
+import { NousResearchIcon } from '~/common/components/icons/vendors/NousResearchIcon';
 import { NovitaAIIcon } from '~/common/components/icons/vendors/NovitaAIIcon';
-
-
-/**
- * Normalizes a host URL by stripping trailing /v1 or /v1/ suffix.
- * Server-side OPENAI_API_PATHS, uses /v1/ for all paths, so we don't repeat it here.
- */
-function normalizeHostStripV1Suffix(host: string): string {
-  return host.replace(/\/v1\/?$/, '');
-}
 
 
 // Verified OpenAI-compatible providers that work with the 'openai' dialect
@@ -39,16 +31,23 @@ interface VerifiedProvider {
 const OPENAI_COMPATIBLE_PROVIDERS: VerifiedProvider[] = [
   // Example Providers
   { id: 'arcee', label: 'Arcee AI', host: 'https://api.arcee.ai/api', hostMatch: 'arcee.ai', category: 'Example Providers', description: 'Open-weight MoE models', docsUrl: 'https://docs.arcee.ai/', icon: ArceeAIIcon },
+  { id: 'baseten', label: 'Baseten', host: 'https://inference.baseten.co', hostMatch: 'inference.baseten.co', category: 'Example Providers', description: 'Curated open models, production inference', docsUrl: 'https://docs.baseten.co/inference/model-apis/overview', icon: BasetenIcon },
   { id: 'chutes', label: 'Chutes AI', host: 'https://llm.chutes.ai', hostMatch: '.chutes.ai', category: 'Example Providers', description: 'Serverless open model inference', docsUrl: 'https://chutes.ai/docs', icon: ChutesAIIcon },
   { id: 'empiriolabs', label: 'EmpirioLabs AI', host: 'https://api.empiriolabs.ai', hostMatch: 'empiriolabs.ai', category: 'Example Providers', description: 'Multi-model API platform', docsUrl: 'https://docs.empiriolabs.ai' },
   { id: 'fireworks', label: 'Fireworks AI', host: 'https://api.fireworks.ai/inference', hostMatch: 'fireworks.ai', category: 'Example Providers', description: 'Fast open model inference', docsUrl: 'https://docs.fireworks.ai/getting-started/quickstart', icon: FireworksAIIcon },
   { id: 'llmapi', label: 'LLM API', host: 'https://api.llmapi.ai', hostMatch: 'llmapi.ai', category: 'Example Providers', description: 'Multi-provider API gateway', docsUrl: 'https://llmapi.ai' },
   { id: 'minimax', label: 'MiniMax', host: 'https://api.minimax.io', hostMatch: 'minimax.io', category: 'Example Providers', description: 'Proprietary reasoning models', docsUrl: 'https://platform.minimax.io/docs', icon: MiniMaxIcon },
+  { id: 'nous', label: 'Nous Research', host: 'https://inference-api.nousresearch.com', hostMatch: 'nousresearch.com', category: 'Example Providers', description: 'Hermes models + Portal subscription gateway', docsUrl: 'https://portal.nousresearch.com/', icon: NousResearchIcon },
   { id: 'novita', label: 'Novita AI', host: 'https://api.novita.ai/openai', hostMatch: 'novita.ai', category: 'Example Providers', description: 'Budget open model inference', docsUrl: 'https://novita.ai/docs', icon: NovitaAIIcon },
+  { id: 'sarvam', label: 'Sarvam AI', host: 'https://api.sarvam.ai/v2', hostMatch: 'sarvam.ai', category: 'Example Providers', description: 'Indic-language and open-weight models', docsUrl: 'https://docs.sarvam.ai/api/token-factory' },
   // Example Proxies
-  { id: 'helicone', label: 'Helicone', host: 'https://oai.hconeai.com', hostMatch: 'hconeai.com', category: 'Example Proxies', description: 'Observability and caching proxy', docsUrl: 'https://docs.helicone.ai/getting-started/quick-start', icon: HeliconeIcon },
   { id: 'cloudflare', label: 'Cloudflare AI Gateway', host: 'https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/openai', hostMatch: 'gateway.ai.cloudflare.com', category: 'Example Proxies', description: 'Caching and analytics gateway', docsUrl: 'https://developers.cloudflare.com/ai-gateway/', icon: CloudflareIcon },
 ];
+
+// Find a provider by its id (the docs reader's icon keys use these ids)
+export function findOpenAIAutoProviderById(id: string): VerifiedProvider | undefined {
+  return OPENAI_COMPATIBLE_PROVIDERS.find(p => p.id === id);
+}
 
 // Find matching provider based on current host value
 export function findMatchingOpenAIAutoProvider(host: string): VerifiedProvider | undefined {
@@ -56,6 +55,14 @@ export function findMatchingOpenAIAutoProvider(host: string): VerifiedProvider |
   return OPENAI_COMPATIBLE_PROVIDERS.find(p =>
     host.includes(p.hostMatch ?? p.host),
   );
+}
+
+/**
+ * The base URL in typed or pasted text: a full endpoint URL loses its endpoint (.../chat/completions, .../responses).
+ * The endpoint must follow a host or path character, or a hostname ('https://responses...') would be cut as it is typed.
+ */
+function _baseUrlFromInput(text: string): string {
+  return text.replace(/([^/])\/(?:chat\/completions|responses)\/?$/, '$1');
 }
 
 
@@ -83,7 +90,7 @@ export function OpenAIHostAutocomplete(props: {
     if (newValue === null)
       props.onChange('');
     else if (typeof newValue === 'string')
-      props.onChange(normalizeHostStripV1Suffix(newValue));
+      props.onChange(_baseUrlFromInput(newValue));
     else
       props.onChange(newValue.host);
   }, [props]);
@@ -93,8 +100,8 @@ export function OpenAIHostAutocomplete(props: {
     if (reason !== 'input')
       return;
 
-    // strip /v1 suffix immediately - gives user clear feedback that it's not needed
-    newInputValue = normalizeHostStripV1Suffix(newInputValue);
+    // reduce a pasted endpoint to its base URL immediately - gives user clear feedback of what is used
+    newInputValue = _baseUrlFromInput(newInputValue);
     setInputValue(newInputValue);
     props.onChange(newInputValue);
   }, [props]);
@@ -109,7 +116,7 @@ export function OpenAIHostAutocomplete(props: {
       <Box sx={{ display: 'flex', flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', justifyContent: 'space-between' }}>
         <FormLabel sx={{ flexWrap: 'nowrap', whiteSpace: 'nowrap' }}>
           API Endpoint
-          <GoodTooltip title={`An OpenAI compatible endpoint to be used in place of 'api.openai.com'.\n\nSelect a verified provider from the list, or type any custom URL.`} arrow placement='top'>
+          <GoodTooltip title={`An OpenAI compatible endpoint to be used in place of 'api.openai.com'.\n\nSelect a verified provider from the list, or type the base URL of any other. A trailing /v1 is optional, another version (e.g. /v2) is kept.`} arrow placement='top'>
             <InfoOutlinedIcon sx={{ ml: 0.5, cursor: 'pointer', fontSize: 'md', color: 'primary.solidBg' }} />
           </GoodTooltip>
         </FormLabel>

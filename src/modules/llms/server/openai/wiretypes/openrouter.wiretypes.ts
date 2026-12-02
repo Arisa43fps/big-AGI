@@ -12,6 +12,13 @@ export const wireOpenrouterModelsListOutputSchema = z.object({
   name: z.string(),
   created: z.number().optional(),
   description: z.string(),
+  // [OpenRouter, 2026-08-06] set on the 12 '~vendor/model-latest' router aliases: the model they point to
+  alias_target: z.object({
+    name: z.string(),
+    slug: z.string(),
+  }).nullish(),
+  // [OpenRouter, 2026-11-24] deprecation date of the model endpoint ('YYYY-MM-DD'), null if not deprecated
+  expiration_date: z.string().nullish(),
   // NOTE: for 'openrouter/auto', this is:  {
   //   "prompt": "-1",
   //   "completion": "-1"
@@ -26,6 +33,24 @@ export const wireOpenrouterModelsListOutputSchema = z.object({
     internal_reasoning: z.string().optional(),
     input_cache_read: z.string().optional(),
     input_cache_write: z.string().optional(),
+    input_cache_write_1h: z.string().optional(), // [OpenRouter, 2026-10-21] Anthropic 1h-TTL write; input_cache_write is then the 5-minute one
+    // [OpenRouter, 2026-08-06] long-context surcharge tiers, ascending by `min_prompt_tokens`; a tier
+    // omitting a price field keeps the price of the tier below it
+    // [OpenRouter, 2026-08-16] a second override shape appeared: time-of-day windows (`utc_start`/`utc_end`, no
+    // `min_prompt_tokens`) on deepseek/deepseek-v4-pro(-0813) (off-peak discount) - it made the strict schema fail
+    // and drop the model; tolerated here and folded as the peak by the parser (listed price never understates)
+    // [OpenRouter, 2026-08-27] `utc_days` (day-of-week list) joined the clock shape (deepseek-v4-flash-vision-exp:
+    // weekend flat + weekday hour windows); a day-only tier carries no utc_start/utc_end
+    overrides: z.array(z.object({
+      min_prompt_tokens: z.number().optional(),
+      utc_start: z.number().optional(),
+      utc_end: z.number().optional(),
+      utc_days: z.array(z.string()).optional(),
+      prompt: z.string().optional(),
+      completion: z.string().optional(),
+      input_cache_read: z.string().optional(),
+      input_cache_write: z.string().optional(),
+    })).optional(),
   }),
   context_length: z.number(),
   architecture: z.object({
@@ -68,6 +93,7 @@ export const wireOpenrouterModelsListOutputSchema = z.object({
       'max_tokens',
       'min_p',
       'parallel_tool_calls',
+      'prediction', // predicted outputs (speculative decoding hint)
       'presence_penalty',
       'reasoning', // Reasoning
       'reasoning_effort', // Legacy (prefer 'reasoning')
@@ -89,6 +115,16 @@ export const wireOpenrouterModelsListOutputSchema = z.object({
     z.string(), // Allow other parameters not in the enum
   ])).optional(),
 
+  // [OpenRouter, 2026-07-31] Per-model reasoning surface. Often present with `supported_efforts` null/absent (most GLM,
+  // Kimi K2.x, Grok 4.20, DeepSeek V3.x), so an empty list means "no information", never "no efforts supported".
+  reasoning: z.object({
+    mandatory: z.boolean().nullish(), // true = reasoning cannot be disabled (rejects the 'off' request)
+    default_enabled: z.boolean().nullish(),
+    supported_efforts: z.array(z.string()).nullish(),
+    default_effort: z.string().nullish(),
+    supports_max_tokens: z.boolean().nullish(), // true = accepts reasoning.max_tokens (thinking budget) instead of/besides efforts
+  }).nullish(),
+
   // not useful to us
   // default_parameters: z.object({
   //   temperature: z.number().nullish(),
@@ -98,6 +134,29 @@ export const wireOpenrouterModelsListOutputSchema = z.object({
 
 });
 
+// [OpenRouter] Key and credits: readers of the fields we use. A field that is missing or of another type reads as absent.
+// - GET /api/v1/key: the calling key
+// - GET /api/v1/credits: what the key's account bought or was granted, and used, in USD
+
+export const wireOpenrouterKeyOutputSchema = z.object({
+  data: z.object({
+    is_free_tier: z.boolean().optional().catch(undefined), // the account never bought credits
+    limit: z.number().nullable().optional().catch(undefined), // the key's spending limit in USD, null without one
+    byok_usage: z.number().optional().catch(undefined), // USD spent through the account's own provider keys
+    free_model_daily_requests: z.object({
+      limit: z.number().optional().catch(undefined),
+    }).optional().catch(undefined),
+  }),
+});
+
+export const wireOpenrouterCreditsOutputSchema = z.object({
+  data: z.object({
+    total_credits: z.number(),
+    total_usage: z.number(),
+  }),
+});
+
+
 // [OpenRouter] Image Generation API - https://openrouter.ai/docs/features/multimodal/image-generation
 // - POST /api/v1/images: { model, prompt, n? } -> { created, data: [{ b64_json, media_type? }], usage? }
 
@@ -106,6 +165,10 @@ export const wireOpenRouterCreateImagesRequestSchema = z.object({
   model: z.string(),
   prompt: z.string(),
   n: z.number().min(1).max(10).optional(),
+  // passthrough params keyed by provider slug; accepted keys per endpoint: GET /api/v1/images/models/{id}/endpoints -> allowed_passthrough_parameters
+  provider: z.object({
+    options: z.record(z.string(), z.record(z.string(), z.unknown())),
+  }).optional(),
 });
 
 export type WireOpenRouterCreateImagesResponse = z.infer<typeof wireOpenRouterCreateImagesResponseSchema>;

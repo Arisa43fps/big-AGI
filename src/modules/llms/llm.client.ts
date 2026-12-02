@@ -2,12 +2,15 @@ import { hasGoogleAnalytics, sendGAEvent } from '~/common/components/3rdparty/Go
 
 import type { DModelsService, DModelsServiceId } from '~/common/stores/llms/llms.service.types';
 import { DLLM, DLLMId, DModelInterfaceV1, LLM_IF_HOTFIX_NoTemperature, LLM_IF_OAI_Chat, LLM_IF_OAI_Fn } from '~/common/stores/llms/llms.types';
+import { DModelsChangelogVia, llmsChangelogErrorText } from '~/common/stores/llms/llms.changelog';
+import { abortSignalReason } from '~/common/util/abortUtils';
 import { applyModelParameterSpecsInitialValues, DModelParameterSpecAny, LLMImplicitParametersRuntimeFallback } from '~/common/stores/llms/llms.parameters';
 import { isLLMChatPricingFree } from '~/common/stores/llms/llms.pricing';
 import { llmsStoreActions } from '~/common/stores/llms/store-llms';
 
-import type { ModelDescriptionSchema } from './server/llm.server.types';
+import type { ListModelsResponse, ModelDescriptionSchema } from './server/llm.server.types';
 import { findServiceAccessOrThrow } from './vendors/vendor.helpers';
+import { llmsDefsVersionFor } from './llm.client.defs';
 
 
 // configuration
@@ -33,31 +36,62 @@ function _clientIdWithVariant(id: string, idVariant?: string): string {
 
 // LLM Model Updates Client Functions
 
-export async function llmsUpdateModelsForServiceOrThrow(serviceId: DModelsServiceId, keepUserEdits: true): Promise<{ models: ModelDescriptionSchema[] }> {
+/**
+ * react-query key of one service's model listing. Shared by the per-service hook (menu item,
+ * vendor setups) and the refresh session, so concurrent listings of a service dedupe into one request
+ * and `useIsFetching` reports either. A missing service maps to a sentinel, never to a prefix.
+ */
+export function llmsListServiceModelsQueryKey(serviceId: DModelsServiceId | null | undefined) {
+  return ['list-models', serviceId || 'missing-service'] as const;
+}
+
+/**
+ * Lists one service's models into the store, logging a changelog entry (a failure entry on error) and
+ * stamping the service's defs version on success. A `signal` aborted while the listing is in flight
+ * drops the result: nothing is written, nothing is logged.
+ */
+export async function llmsUpdateModelsForServiceOrThrow(
+  serviceId: DModelsServiceId,
+  changelog: { at: number; via: DModelsChangelogVia },
+  signal?: AbortSignal,
+): Promise<{ models: ModelDescriptionSchema[] }> {
 
   // get the access, assuming there's no client config and the server will do all
   const { service, vendor, transportAccess } = findServiceAccessOrThrow(serviceId);
 
-
-  // [CSF] Pre-load client-side executor if needed
-  let clientSideListModels: typeof import('./llm.client.direct-listModels').clientSideListModels | undefined;
-  if (!!transportAccess && typeof transportAccess === 'object' && (transportAccess as any).clientSideFetch)
-    try {
-      clientSideListModels = (await import('./llm.client.direct-listModels')).clientSideListModels;
-    } catch (error) {
-      throw new Error(`Direct model listing issue: ${(error as any)?.message || 'unknown loading error'}`, { cause: error });
-    }
-
   // fetch models
   let models: ModelDescriptionSchema[];
+  let accessStatus: ListModelsResponse['accessStatus'];
 
-  // LLMs [CSM] Direct Execution
-  if (clientSideListModels)
-    models = await clientSideListModels(transportAccess);
+  // a listing failure is logged as an entry, then rethrown verbatim (callers match the messages)
+  try {
 
-  // LLMs tRPC Execution
-  else
-    models = (await vendor.rpcUpdateModelsOrThrow(transportAccess)).models;
+    // [CSF] Pre-load client-side executor if needed
+    let clientSideListModels: typeof import('./llm.client.direct-listModels').clientSideListModels | undefined;
+    if (!!transportAccess && typeof transportAccess === 'object' && (transportAccess as any).clientSideFetch)
+      try {
+        clientSideListModels = (await import('./llm.client.direct-listModels')).clientSideListModels;
+      } catch (error) {
+        throw new Error(`Direct model listing issue: ${(error as any)?.message || 'unknown loading error'}`, { cause: error });
+      }
+
+    // LLMs [CSM] Direct Execution
+    if (clientSideListModels)
+      ({ models, accessStatus } = await clientSideListModels(transportAccess));
+
+    // LLMs tRPC Execution
+    else
+      ({ models, accessStatus } = await vendor.rpcUpdateModelsOrThrow(transportAccess));
+
+  } catch (error) {
+    if (!signal?.aborted)
+      llmsStoreActions().appendModelsChangelog({ at: changelog.at, sId: serviceId, via: changelog.via, err: llmsChangelogErrorText(error) });
+    throw error;
+  }
+
+  // stopped while in flight: drop the result
+  if (signal?.aborted)
+    throw abortSignalReason(signal);
 
 
   // update the global models store
@@ -67,15 +101,23 @@ export async function llmsUpdateModelsForServiceOrThrow(serviceId: DModelsServic
   llmsStoreActions().setServiceLLMs(
     service.id,
     factoryLLMs,
-    keepUserEdits,
+    true,
     false,
+    changelog,
   );
+
+  // what the vendor told about the key is stored with the service, as its models are
+  llmsStoreActions().setServiceAccessStatus(service.id, accessStatus);
+
+  // the service is now listed with the current model definitions (see llm.client.defs.ts)
+  llmsStoreActions().stampServiceDefs(service.id, llmsDefsVersionFor(vendor.id, service.setup));
 
   // figure out which vendors are actually used and useful
   hasGoogleAnalytics && sendGAEvent('event', 'app_models_updated', {
     app_models_source_id: service.id,
     app_models_source_label: service.label,
     app_models_updated_count: models.length || 0,
+    app_models_update_via: changelog.via,
     app_models_vendor_id: vendor.id,
     app_models_vendor_label: vendor.name,
   });
@@ -150,14 +192,20 @@ function _createDLLMFromModelDescription(d: ModelDescriptionSchema, service: DMo
   };
 
   // set the pricing
-  if (d.chatPrice && typeof d.chatPrice === 'object')
+  if (d.chatPrice && typeof d.chatPrice === 'object') {
+    // drop the wire-compat cache tag (the server emits it for older clients; not stored) - TODO: delete after 2026-12-03
+    const { cache, ...chatPrice } = d.chatPrice;
+    const cacheNoTag = cache ? { ...cache } : undefined;
+    if (cacheNoTag) delete cacheNoTag.cType;
     dllm.pricing = {
       chat: {
-        ...d.chatPrice,
+        ...chatPrice,
+        ...(cacheNoTag && { cache: cacheNoTag }),
         // compute the free status
         _isFree: isLLMChatPricingFree(d.chatPrice),
       },
     };
+  }
 
   // set other params from spec's initialValues
   if (dllm.parameterSpecs?.length)
@@ -175,7 +223,7 @@ function _createDLLMFromModelDescription(d: ModelDescriptionSchema, service: DMo
  *
  * @param sourceLlm - The source LLM to clone
  * @param cloneLabel - Display label for the clone
- * @param cloneVariant - Variant suffix for the clone ID (will be appended as `-{variant}`)
+ * @param cloneVariant - Variant suffix for the clone ID (will be appended as `::{variant}`)
  * @returns The new DLLM object ready to be added to the store
  */
 export function createDLLMUserClone(sourceLlm: DLLM, cloneLabel: string, cloneVariant: string): DLLM {

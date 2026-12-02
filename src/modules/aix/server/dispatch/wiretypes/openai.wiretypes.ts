@@ -15,6 +15,16 @@ import * as z from 'zod/v4';
 //
 
 
+/**
+ * Processing tier - request and response, Chat Completions and Responses (xAI echoes it too).
+ * Request: 'flex' (0.5x, slower), 'fast' (2x, up to 2.5x faster; 'priority' is the legacy name, still accepted), 'default', 'auto',
+ * 'ultrafast' (6x, up to 6x faster; 2026-09-29: Responses only, per model - 400 "Invalid service_tier argument" elsewhere).
+ * Response: the tier actually served - 'default' on a downgraded fast/flex request, 'priority' for fast, 'ultrafast' as is.
+ * Open to new tiers rather than failing on an unknown value.
+ */
+const OpenAIWire_ServiceTier_schema = z.enum(['auto', 'default', 'flex', 'fast', 'priority', 'ultrafast']).or(z.string());
+
+
 export namespace OpenAIWire_ContentParts {
 
   /// Content parts - Input
@@ -50,10 +60,20 @@ export namespace OpenAIWire_ContentParts {
     }),
   });
 
+  const OpenRouter_VideoUrlContentPart_schema = z.object({
+    // [OpenRouter] input content: video by URL - OR extension, not standard OpenAI. Provider-dependent:
+    // YouTube URLs pass through only to AI-Studio-served Gemini; other providers need direct/base64 URLs
+    type: z.literal('video_url'),
+    video_url: z.object({
+      url: z.string(),
+    }),
+  });
+
   export const ContentPart_schema = z.discriminatedUnion('type', [
     TextContentPart_schema,
     ImageContentPart_schema,
     OpenAI_AudioContentPart_schema,
+    OpenRouter_VideoUrlContentPart_schema,
   ]);
 
   export function TextContentPart(text: string): z.infer<typeof TextContentPart_schema> {
@@ -66,6 +86,10 @@ export namespace OpenAIWire_ContentParts {
 
   export function OpenAI_AudioContentPart(data: string, format: 'wav' | 'mp3'): z.infer<typeof OpenAI_AudioContentPart_schema> {
     return { type: 'input_audio', input_audio: { data, format } };
+  }
+
+  export function OpenRouter_VideoUrlContentPart(url: string): z.infer<typeof OpenRouter_VideoUrlContentPart_schema> {
+    return { type: 'video_url', video_url: { url } };
   }
 
   /// Content parts - Output
@@ -251,6 +275,7 @@ export namespace OpenAIWire_Tools {
        */
       properties: z.json().optional(), // FC-DEF params schema
       required: z.array(z.string()).optional(),
+      additionalProperties: z.boolean().optional(), // set to false by the adapter for strict tool invocations: undeclared here, the request parse stripped it
     }).optional(),
     /**
      * [OpenAI Structured Outputs, 2024-08-06]
@@ -272,6 +297,28 @@ export namespace OpenAIWire_Tools {
         name: z.string(), // Allows names like $web_search
         description: z.string().optional(),
       }),
+    }),
+    // [OpenRouter, 2026-09-08] server tools, run by OpenRouter itself (behavior: aix.wiretypes.openrouter.ts). Parameter
+    // names are OpenRouter's: https://openrouter.ai/docs/guides/features/server-tools/web-search and /web-fetch
+    z.object({
+      type: z.literal('openrouter:web_search'),
+      parameters: z.object({
+        engine: z.enum(['auto', 'native', 'exa', 'parallel', 'firecrawl', 'perplexity']).optional(), // default 'auto': native where the provider has it, else Exa
+        mode: z.string().optional(), // Exa: instant|fast|auto|deep-lite|deep|deep-reasoning, Parallel: turbo|fast|basic|advanced; not validated against the engine upstream
+        max_results: z.number().int().min(1).max(25).optional(), // Perplexity: 1-20; ignored by native
+        max_uses: z.number().int().min(1).optional(), // enforced one above the number set (aix.wiretypes.openrouter.ts)
+        max_total_results: z.number().int().min(1).optional(),
+        search_context_size: z.enum(['low', 'medium', 'high']).optional(), // ignored by native and Firecrawl
+        max_characters: z.number().int().min(1).max(100000).optional(), // wins over search_context_size; ignored by native and Firecrawl
+      }).optional(),
+    }),
+    z.object({
+      type: z.literal('openrouter:web_fetch'),
+      parameters: z.object({
+        engine: z.enum(['auto', 'native', 'exa', 'openrouter', 'firecrawl', 'parallel']).optional(),
+        max_uses: z.number().int().min(1).optional(), // enforced one above the number set (aix.wiretypes.openrouter.ts)
+        max_content_tokens: z.number().int().min(1).optional(),
+      }).optional(),
     }),
   ]);
 
@@ -332,7 +379,7 @@ export namespace OpenAIWire_API_Chat_Completions {
 
     // [OpenRouter, 2025-12-31] Extension for Image Generation Configuration (works with Gemini models at the beginning)
     image_config: z.object({
-      aspect_ratio: z.enum(['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9']).optional(),
+      aspect_ratio: z.enum(['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1']).optional(),
       image_size: z.enum(['1K', '2K', '4K']).optional(),
     }).optional(),
 
@@ -417,7 +464,11 @@ export namespace OpenAIWire_API_Chat_Completions {
 
     // -- Vendor-specific extensions to the request --
 
+    // [OpenRouter, 2026-09-08] server-tool step budget, shared by every 'openrouter:*' tool; default and cap 30 upstream, enforced one above the number set (aix.wiretypes.openrouter.ts)
+    max_tool_calls: z.number().int().min(1).max(30).optional(),
+
     // [OpenRouter, 2025-10-22] OpenRouter-specific plugins parameter for web search and other hosted tools
+    // [OpenRouter, 2026-09-08] the 'web' plugin is deprecated upstream in favor of the 'openrouter:web_search' tool; kept for endpoints without tool support
     plugins: z.array(z.union([
       z.object({
         id: z.literal('web'),
@@ -467,11 +518,16 @@ export namespace OpenAIWire_API_Chat_Completions {
     // [Z.ai, 2025-xx] GLM thinking mode: type 'enabled' | 'disabled'
     // [DeepSeek, 2026-04-23] V4 thinking mode: same binary shape; depth is controlled via top-level `reasoning_effort`
     thinking: z.object({
-      type: z.enum(['enabled', 'disabled']),
+      type: z.enum(['enabled', 'disabled']).optional(), // [Z.ai] may be omitted when only clear_thinking is sent
+      clear_thinking: z.boolean().optional(), // [Z.ai] false: keep the reasoning_content sent back on earlier turns
     }).optional(),
 
     // [Alibaba, 2026-06-26] Qwen (and DashScope-hosted third-party) thinking toggle via compatible-mode; Qwen ignores `reasoning_effort`
     enable_thinking: z.boolean().optional(),
+
+    // [NVIDIA NIM, 2026-07-25] vLLM-style chat template kwargs - the inner key is model-family-specific
+    // (verified live: `{thinking: false}` suppresses `reasoning_content` on Nemotron 3; accepted as a no-op elsewhere)
+    chat_template_kwargs: z.record(z.string(), z.union([z.boolean(), z.string(), z.number()])).optional(),
 
     seed: z.number().int().optional(),
     stop: z.array(z.string()).optional(), // Up to 4 sequences where the API will stop generating further tokens.
@@ -491,7 +547,7 @@ export namespace OpenAIWire_API_Chat_Completions {
     // (OMITTED BY CHOICE) advanced API configuration
     // store: z.boolean().optional(), // Defaults to false. Whether or not to store the output of this chat completion request for use in our model distillation or evals products.
     // metadata: z.record(z.string(), z.any()).optional(), // Developer-defined tags and values used for filtering completions in [the dashboard](https://platform.openai.com/completions)
-    // service_tier: z.string().optional(),
+    service_tier: OpenAIWire_ServiceTier_schema.nullish(), // [2026-09-03]
 
   });
 
@@ -519,7 +575,8 @@ export namespace OpenAIWire_API_Chat_Completions {
   const Usage_schema = z.object({
     prompt_tokens: z.number(),
     completion_tokens: z.number(),
-    total_tokens: z.number(),
+    total_tokens: z.number()
+      .optional(), // [OpenAI-compatible relays, 2026-10] omitted; never read
 
     // [OpenAI, 2024-10-01] breaks down the input tokens into components
     prompt_tokens_details: z.object({
@@ -556,6 +613,7 @@ export namespace OpenAIWire_API_Chat_Completions {
     // [OpenRouter, 2025-01-22] cost as direct number
     cost: z.union([
       z.number(), // OpenRouter sends cost as a number directly
+      z.string(), // [OpenAI-compatible relays, 2026-11] a decimal string, e.g. "0.004044348"
       z.looseObject({
         input_tokens_cost: z.number().optional(),
         output_tokens_cost: z.number().optional(),
@@ -563,6 +621,14 @@ export namespace OpenAIWire_API_Chat_Completions {
         total_cost: z.number().optional(),
       }),
     ]).nullish(),
+
+    // [OpenRouter, 2026-09-08] server tools ('openrouter:web_search' / 'web_fetch') counters; web_search_requests is also reported for the legacy 'web' plugin.
+    // tool_calls_*: the calls OpenRouter runs itself, of any server tool (search, fetch, datetime, image generation, ...); absent when the provider runs them natively
+    server_tool_use_details: z.object({
+      web_search_requests: z.number().nullish(),
+      tool_calls_requested: z.number().nullish(),
+      tool_calls_executed: z.number().nullish(),
+    }).nullish(),
 
     // [OpenRouter, 2025-10-22] additional usage fields when used with Chutes
     // is_byok: z.boolean().optional(), // Bring Your Own Key indicator
@@ -623,6 +689,13 @@ export namespace OpenAIWire_API_Chat_Completions {
       }),
     })).optional(),
 
+    /**
+     * [2026-08-16] Plain reasoning text, sent INSTEAD of reasoning_content by some hosts (non-streaming): Modular Cloud
+     * z-ai/glm-5.2 + moonshotai/kimi-k2.7-code (reasoning_content: null there), Groq + Cerebras gpt-oss-120b, TogetherAI
+     * DeepSeek-V4-Flash. OpenRouter/Nous send it too, duplicated in reasoning_details - the parser reads it as a fallback only.
+     */
+    reasoning: z.string().nullable().optional(),
+
   });
 
   const Choice_NS_schema = z.object({
@@ -634,6 +707,8 @@ export namespace OpenAIWire_API_Chat_Completions {
 
     finish_reason: z.union([FinishReason_Enum, z.string()])
       .nullable(),
+    // [OpenRouter] the provider's own finish reason, behind the normalized one: read on finish_reason 'error'
+    native_finish_reason: z.string().nullish(),
 
     // (OMITTED BY CHOICE) We will not support logprobs for now, so it's disabled here and in the request
     // logprobs: z.any().nullable().optional() // Log probability information for the choice.
@@ -702,9 +777,9 @@ export namespace OpenAIWire_API_Chat_Completions {
     type: z.enum([
       'function',
       'builtin_function', // [Moonshot, 2025-11-09] (S-parse) Support Moonshot-over-OpenAI builtin tools (builtin_function)
-    ]).optional(),
+    ]).nullish(), // [NVIDIA, 2026-11-11] null on the argument chunks (z-ai/glm-5.3-flash)
 
-    id: z.string().optional(), // id of the tool call - set likely only in the first chunk
+    id: z.string().nullish(), // id of the tool call - set likely only in the first chunk; null afterwards on Alibaba (qwen3.7-*, qwen3.8-max), Fireworks (minimax-m3), NVIDIA
 
     function: z.object({
       /**
@@ -730,16 +805,19 @@ export namespace OpenAIWire_API_Chat_Completions {
     content: z.string().nullish()
       // [Mistral, 2025-10-15] Mistral SPEC-BREAKING thinking fragments
       .or(z.array(z.object({
-        type: z.string(), // 'thinking', but relaxed
+        type: z.string(), // 'thinking' or 'text', but relaxed
         thinking: z.array(z.object({
           type: z.string(),
           text: z.string(),
         })).optional(),
+        text: z.string().optional(), // [Mistral, 2026-11-17] for type: 'text' blocks - Mistral Large 4 sends the first answer chunk beside the last thinking block
       }))),
     // delta-reasoning content
     reasoning_content: z.string().nullable().optional(), // [Deepseek, 2025-01-20]
     // [OpenRouter, 2025-01-20] Reasoning traces
     reasoning_details: z.array(OpenAIWire_ContentParts.OpenRouter_ReasoningDetail_schema).nullish(),
+    // [2026-08-16, Modular] plain reasoning text, sent instead of reasoning_content by some hosts (Modular glm-5.2/kimi-k2.7-code, Groq + Cerebras gpt-oss-120b, Together DeepSeek-V4-Flash; OpenRouter duplicates it in reasoning_details)
+    reasoning: z.string().nullable().optional(),
     // delta-tool-calls content
     tool_calls: z.array(ChunkDeltaToolCalls_schema).optional()
       .nullable(), // [TogetherAI] added .nullable(), see https://github.com/togethercomputer/together-python/issues/160
@@ -780,6 +858,8 @@ export namespace OpenAIWire_API_Chat_Completions {
     finish_reason: z.union([FinishReason_Enum, z.string()])
       .nullable()   // very common, e.g. Azure
       .optional(),  // [OpenRouter] added .optional() which only has the delta field in the whole chunk choice
+    // [OpenRouter] the provider's own finish reason, behind the normalized one: read on finish_reason 'error'
+    native_finish_reason: z.string().nullish(),
 
     // (OMITTED BY CHOICE) We will not support logprobs for now, so it's disabled here and in the request
     // logprobs: z.any().nullable().optional() // Log probability information for the choice.
@@ -798,7 +878,8 @@ export namespace OpenAIWire_API_Chat_Completions {
     ])
       // .or(z.string()) // [Perplexity, 2025-10-20] future resiliency post perplexity still breaking the openai compatibility
       .optional(), // [FastAPI, 2025-04-24] the FastAPI dialect sadly misses the 'chat.completion.chunk' type
-    id: z.string(),
+    id: z.string()
+      .optional(), // [OpenAI-compatible relays, 2026-10] omitted on the usage chunk, at times on every chunk; read only when set
 
     /**
      * A list of chat completion choices.
@@ -807,7 +888,8 @@ export namespace OpenAIWire_API_Chat_Completions {
      */
     choices: z.array(ChunkChoice_schema),
 
-    model: z.string(), // The model used for the chat completion.
+    model: z.string() // The model used for the chat completion.
+      .optional(), // [OpenAI-compatible relays, 2026-10] omitted on the usage chunk, at times on every chunk; read only when set
     usage: Usage_schema.optional(), // If requested
     created: z.number() // The Unix timestamp (in seconds) of when the chat completion was created.
       .optional(), // [FastAPI, 2025-04-24] the FastAPI dialect sadly misses the 'created' field
@@ -857,52 +939,45 @@ export namespace OpenAIWire_API_Images_Generations {
 
   /** GPT Image family models - shared between this namespace, Images_Edits, and the Responses image_generation tool. */
   export const GptImageModels_schema = z.enum([
+    'gpt-image-2.6-flare', // 2026-11-04 - fast iteration; +'complexity' (low|medium|high, default high, not sent); ~4x/3x the 2.5 tokens at 'low'/'medium', same from 'high' up
+    'gpt-image-2.6-sunburst', // 2026-11-04 - same price/tokens as flare, 2-4x latency, for detailed visual work
+    'gpt-image-2.5-flare', // 2026-09-08 - fast, the T2I default; +'xhigh'/'max' quality, arbitrary WxH sizes (mult of 16, 1:3..3:1, <=3840)
+    'gpt-image-2.5-sunburst', // 2026-09-08 - same price/tokens as flare, ~2x latency, tuned for edit precision
     'gpt-image-2',
-    'gpt-image-1.5',
-    'gpt-image-1',
-    'gpt-image-1-mini',
+    'gpt-image-1.5', // leaves OpenAI on 2026-12-01 (Azure: 2026-12-16)
+    'gpt-image-1-mini', // leaves OpenAI on 2026-12-01 (Azure: 2027-04-07)
   ]);
 
   export type Request = z.infer<typeof Request_schema>;
   const Request_schema = z.object({
 
-    // 32,000 for gpt-image family, 4,000 for dall-e-3, 1,000 for dall-e-2
+    // 32,000 for the gpt-image family
     prompt: z.string().max(32000),
 
-    model: z.union([
-      GptImageModels_schema,
-      z.enum([
-        'dall-e-3',
-        'dall-e-2', // default
-      ]),
-    ]).optional(),
+    // DALL·E 2/3 were removed from the API on 2026-05-12
+    model: GptImageModels_schema.optional(),
 
-    // The number of images to generate. Must be between 1 and 10. For dall-e-3, only n=1 is supported.
+    // The number of images to generate. Must be between 1 and 10.
     n: z.number().min(1).max(10).nullable().optional(),
 
     // Image quality
     quality: z.enum([
       'auto',                   // default
-      'high', 'medium', 'low',  // gpt-image
-      'hd', 'standard',         // dall-e-3: hd | standard, dall-e-2: only standard
+      'max', 'xhigh',           // gpt-image-2.5 and 2.6 only (400 on older)
+      'high', 'medium', 'low',
     ]).optional(),
 
-    // The format in which generated images with dall-e-2 and dall-e-3 are returned.
-    // GPT Image models will always return base64-encoded images and do NOT support this parameter.
+    // GPT Image models always return base64 and reject this parameter ('Unknown parameter'); kept for the LocalAI dialect
     response_format: z.enum(['url', 'b64_json']).optional(),
 
-    // size of the generated images
+    // size of the generated images - the API also accepts arbitrary WxH (multiples of 16, 1:3..3:1, longest edge 3840), not exposed yet
     size: z.enum([
-      'auto',       // GI (or default if omitted)
-      '256x256',    //          D2
-      '512x512',    //          D2
-      '1024x1024',  // GI  D3  D2
-      // landscape
-      '1536x1024',  // GI
-      '1792x1024',  //      D3
-      // portrait
-      '1024x1536',  // GI
-      '1024x1792',  //      D3
+      'auto',       // default if omitted
+      '1024x1024',
+      '1536x1024',  // landscape
+      '1024x1536',  // portrait
+      '256x256',    // LocalAI only
+      '512x512',    // LocalAI only
     ]).optional(),
 
     // optional unique identifier representing your end-user
@@ -922,12 +997,6 @@ export namespace OpenAIWire_API_Images_Generations {
 
     // WEBP/JPEG compression level for GPT Image models
     output_compression: z.number().min(0).max(100).int().optional(),
-
-
-    // -- Dall-E 3 Specific Parameters --
-
-    // DALL-E 3 ONLY - style - defaults to vivid
-    style: z.enum(['vivid', 'natural']).optional(),
 
   });
 
@@ -968,17 +1037,14 @@ export namespace OpenAIWire_API_Images_Edits {
    */
   export const Request_schema = z.object({
 
-    // 32,000 for gpt-image, 1,000 for dall-e-2
+    // 32,000 for the gpt-image family
     prompt: z.string().max(32000),
 
     // image: file | file[] - REQUIRED - Handled as file uploads in FormData ('image' field)
 
     // mask: file - OPTIONAL - Handled as file upload in FormData ('mask' field)
 
-    model: z.union([
-      OpenAIWire_API_Images_Generations.GptImageModels_schema,
-      z.enum(['dall-e-2' /* dall-e-3 does not do image edits */]),
-    ]).optional(),
+    model: OpenAIWire_API_Images_Generations.GptImageModels_schema.optional(),
 
     // Number of images to generate, between 1 and 10
     n: z.number().min(1).max(10).nullable().optional(),
@@ -986,23 +1052,16 @@ export namespace OpenAIWire_API_Images_Edits {
     // Image quality
     quality: z.enum([
       'auto',                   // default
-      'high', 'medium', 'low',  // gpt-image
-      'standard',               // dall-e-2: only standard
+      'max', 'xhigh',           // gpt-image-2.5 and 2.6 only (400 on older)
+      'high', 'medium', 'low',
     ]).optional(),
-
-    // response_format: string - OPTIONAL - Defaults to 'url'. Only for DALL-E 2. GPT Image models always return b64_json.
-    // OMITTED here as we'll enforce b64_json or handle it based on model if DALL-E 2 edit were supported.
 
     // size of the generated images
     size: z.enum([
-      'auto',       // GI (or default if omitted)
-      '256x256',    //          D2
-      '512x512',    //          D2
-      '1024x1024',  // GI       D2
-      // landscape
-      '1536x1024',  // GI
-      // portrait
-      '1024x1536',  // GI
+      'auto',       // default if omitted
+      '1024x1024',
+      '1536x1024',  // landscape
+      '1024x1536',  // portrait
     ]).optional(),
 
     // optional unique identifier representing your end-user
@@ -1111,7 +1170,7 @@ export namespace OpenAIWire_Responses_Items {
       }),
     ]).catch((ctx) => {
       console.log('[DEV] AIX: OpenAI Responses: unknown annotation type, ignoring:', (ctx.value as any)?.type);
-      return { type: 'url_citation', url: '' };
+      return { type: 'file_path', file_id: '' }; // a shape the parser ignores: a url_citation stand-in was emitted as an empty citation
     })).optional(),
     // [DO-NOT-CARE] // logprobs: ...
   });
@@ -1134,16 +1193,35 @@ export namespace OpenAIWire_Responses_Items {
 
   // Output Items: Content ('message': ['output_text', 'refusal']), Reasoning ('reasoning': [ReasoningItemSummaryTextPart_schema]), Function Call ('function_call': [OutputFunctionCallItem_schema]), and more
 
+  /**
+   * Output item 'status' values are EMPIRICAL, and vendors invent new ones per item type (xAI especially).
+   * A closed enum fails the whole OutputItem union, which kills the stream and loses an otherwise-good
+   * response, so an unobserved value degrades to undefined ('no status known') with a log, never a throw.
+   * Rule: list only values actually seen for THAT item type - the fallback covers the rest.
+   * NOTE: the item union is discriminated by type: a plain union runs every branch, and their fallbacks log for valid items.
+   */
+  const _outputItemStatus_schema = <const T extends readonly [string, ...string[]]>(itemType: string, statuses: T) =>
+    z.enum(statuses).optional().catch((ctx) => {
+      console.log(`[DEV] AIX: OpenAI Responses: unknown item status (matching '${itemType}'), ignoring:`, ctx.value);
+      return undefined;
+    });
+
   const _OutputItemBase_schema = z.object({
-    status: z.enum(['in_progress', 'completed', 'incomplete']).optional(), // status of the output item
+    // NOTE: no 'failed' here - not observed on the items that use this base ('message', 'reasoning', 'function_call'),
+    // which have no server-side execution to fail; the hosted-tool items below redefine this with what they do emit
+    status: _outputItemStatus_schema('*', [
+      'in_progress', 'completed', 'incomplete', // base
+    ]),
   });
 
   const OutputContentItem_schema = _OutputItemBase_schema.extend({
     type: z.literal('message'),
     id: z.string(), // unique ID of the output item
     role: z.literal('assistant'), // [?XAI] also 'tool'?
-    content: z.array(_ContentItem_Parts_schema),
-    phase: z.enum(['commentary', 'final_answer']).or(z.string()).optional(), // [OpenAI, 2026-03-03] message phase indicator for multi-phase responses
+    content: z.array(_ContentItem_Parts_schema)
+      .optional(), // [Sakana Namazu] absent when the item opens ('response.output_item.added')
+    phase: z.enum(['commentary', 'final_answer']).or(z.string()) // [OpenAI, 2026-03-03] message phase indicator for multi-phase responses
+      .nullish(), // [Responses-compatible relays] null
   });
 
   export type OutputReasoningItem = z.infer<typeof OutputReasoningItem_schema>;
@@ -1155,7 +1233,8 @@ export namespace OpenAIWire_Responses_Items {
      * 2026-01-22: re-enabled with nullish, as XAI lists it as required
      */
     id: z.string().optional(),
-    summary: z.array(ReasoningItem_SummaryTextPart_schema), // summary of the reasoning
+    summary: z.array(ReasoningItem_SummaryTextPart_schema) // summary of the reasoning
+      .optional(), // [Sakana Namazu] absent when the item opens ('response.output_item.added')
     encrypted_content: z.string().nullish(), // populated when a response is generated with reasoning.encrypted_content in the include
   });
 
@@ -1182,11 +1261,11 @@ export namespace OpenAIWire_Responses_Items {
     // BREAKING CHANGE from OpenAI - 2025-12-11
     // redefining the following because we need 'searching' too here (seen during web search streaming)
     // [XAI] 2025-01-23: added 'failed' as xAI returns this when web search fails
-    status: z.enum([
+    status: _outputItemStatus_schema('web_search_call', [
       'searching', // 2025-12-11: seen on OpenAI for `web_search_call` items when used with GPT 5.2 Pro, with web search on
       'failed', // 2025-01-23: seen on xAI for `web_search_call` items when web search fails
-      'in_progress', 'completed', 'incomplete',
-    ]).optional(),
+      'in_progress', 'completed', 'incomplete', // base
+    ]),
 
     // action may be present with `include: ['web_search_call.action.sources']`
     action: z.union([
@@ -1215,7 +1294,7 @@ export namespace OpenAIWire_Responses_Items {
       // Action type: 'open_page' - opens/visits a specific web page
       z.object({
         type: z.literal('open_page'),
-        url: z.string().nullable(), // URL to open (can be null in some cases)
+        url: z.string().nullish(), // URL to open (can be null in some cases; [Meta AI] absent on 'failed' opens)
       }),
 
       // Action type: 'find_in_page' - searches for a pattern within an opened page
@@ -1235,17 +1314,25 @@ export namespace OpenAIWire_Responses_Items {
   const OutputImageGenerationCallItem_schema = _OutputItemBase_schema.extend({
     type: z.literal('image_generation_call'),
     id: z.string(), // unique ID of the image generation call (output item ID)
-    result: z.string().optional(), // base64 image data when completed
-    revised_prompt: z.string().optional(), // the revised prompt used for generation
+    result: z.string().nullish(), // base64 image data when completed
+    revised_prompt: z.string().nullish(), // the revised prompt used for generation
     // Docs: "in_progress" | "completed" | "generating" | "failed".
-    // 'incomplete' kept as defensive carryover from OutputItemBase (not doc'd for this item).
-    status: z.enum([
+    status: _outputItemStatus_schema('image_generation_call', [
       'in_progress', 'completed', 'generating', 'failed',
       'incomplete', // defensive: not in docs for image_generation_call, but harmless to accept
-    ]).optional(),
+    ]),
+    // [OpenAI, 2026-10-13] set on status 'failed', which carries no result; the model then continues with text
+    error: z.object({
+      code: z.string().nullish(), // e.g. 'moderation_blocked'
+      message: z.string().nullish(),
+      // also: type ('image_generation_user_error'), param, moderation_details { categories, moderation_stage } - not read
+    }).nullish().catch((ctx) => {
+      console.log('[DEV] AIX: OpenAI Responses: unknown image_generation_call error shape, ignoring:', ctx.value);
+      return undefined;
+    }),
     // Echoed configuration from the tool request - the API returns these on the done item with
     // RESOLVED values (e.g. size:"auto" becomes "1536x1024"). Confirmed live on 2026-04-21 log.
-    output_format: z.enum(['png' /* default */, 'jpeg', 'webp']).optional(),
+    output_format: z.enum(['png' /* default */, 'jpeg', 'webp']).or(z.string()).nullish(), // the SDK also types 'gif' | 'svg'
     // NOTE: we also see the following echoed in the image_generation_call item, but don't make use of them for now
     // background: z.enum(['transparent', 'opaque', 'auto' /* default */]).optional(),
     // quality: z.enum(['auto', 'high', 'medium', 'low']).optional(),
@@ -1263,10 +1350,10 @@ export namespace OpenAIWire_Responses_Items {
     type: z.literal('code_interpreter_call'),
 
     // override
-    status: z.enum([
+    status: _outputItemStatus_schema('code_interpreter_call', [
       'interpreting', 'failed',
-      'in_progress', 'completed', 'incomplete', // default
-    ]).optional(),
+      'in_progress', 'completed', 'incomplete', // base
+    ]),
 
     id: z.string(),
     container_id: z.string().nullish(),
@@ -1289,6 +1376,13 @@ export namespace OpenAIWire_Responses_Items {
     call_id: z.string(), // identifier to map this custom tool call to a tool call output
     name: z.string(), // name of the custom tool being called (e.g., "x_user_search")
     input: z.string(), // the input for the custom tool call generated by the model
+
+    // override - OpenAI doesn't document a status here (client-executed, nothing server-side to fail),
+    // but xAI reuses this item to REPORT its own hosted x_* tools, which do fail
+    status: _outputItemStatus_schema('custom_tool_call', [
+      'failed', // 2026-08-14: seen on xAI for `x_user_search` when the hosted search fails
+      'in_progress', 'completed', 'incomplete', // base
+    ]),
   });
 
 
@@ -1305,7 +1399,7 @@ export namespace OpenAIWire_Responses_Items {
    * - Function Call Item (no parts, details are inside)
    *
    */
-  export const OutputItem_schema = z.union([
+  export const OutputItem_schema = z.discriminatedUnion('type', [
     // Text output
     OutputContentItem_schema, // assistant/tool message/refusal
     OutputReasoningItem_schema,
@@ -1399,6 +1493,10 @@ export namespace OpenAIWire_Responses_Items {
     role: z.literal('assistant'),
     // assistant inputs: 'output_text', 'refusal'
     content: z.array(_ContentItem_Parts_schema),
+    // [OpenAI, 2026-02-24] message phase: 'commentary' (preambles/progress) vs 'final_answer'. gpt-5.4+ set
+    // it on every assistant message; docs require resending it on replay (dropping it degrades performance).
+    // Assistant messages only - the API 400s it on user/system/developer/function_call items.
+    phase: z.enum(['commentary', 'final_answer']).optional(),
   });
 
   const InputMessage_Compat_schema = z.union([
@@ -1443,6 +1541,7 @@ export namespace OpenAIWire_Responses_Tools {
       type: z.literal('object'),
       properties: z.json().optional(), // FC-DEF params schema (Responses)
       required: z.array(z.string()).optional(),
+      additionalProperties: z.boolean().optional(), // set to false by the adapter for strict tool invocations: undeclared here, the request parse stripped it
     }).optional(),
     strict: z.boolean().optional(), // enforce strict parameter validation
   });
@@ -1464,7 +1563,7 @@ export namespace OpenAIWire_Responses_Tools {
   const WebSearchTool_schema = z.object({
     type: z.enum(['web_search', 'web_search_preview', 'web_search_preview_2025_03_11']),
     search_context_size: z.enum(['low', 'medium', 'high']).optional(),
-    // [OpenAI 2026-04-23, GPT-5.5] API echoes user_location as `null` (not undefined) when unset - so .nullish()
+    // [OpenAI] when unset, the API echoes the location it applies: { type: 'approximate', country: 'US' }, the other fields null
     user_location: z.object({
       type: z.literal('approximate'),
       // API echoes these as `null` when unset, not omitted - so .nullish()
@@ -1482,8 +1581,14 @@ export namespace OpenAIWire_Responses_Tools {
     action: z.enum(['generate', 'edit', 'auto']).or(z.string()).optional(),
     background: z.enum(['transparent', 'opaque', 'auto']).optional(), // defaults to 'auto'
     /**
+     * Planning effort of the image model (gpt-image-2.6+), independent of quality. Defaults to 'high'. Overrides the outer reasoning.effort:
+     * when omitted, an explicit reasoning.effort is passed as complexity, which gpt-image-2 and 2.5 reject at any value, 2.6 outside low|medium|high.
+     */
+    complexity: z.enum(['low', 'medium', 'high']).optional(),
+    /**
      * Control how much effort the model will exert to match the style and features, especially facial features, of input images.
-     * Supported for gpt-image-1 / gpt-image-1.5+ (not gpt-image-1-mini). Defaults to 'low'.
+     * Only gpt-image-1 and gpt-image-1.5 accept it - gpt-image-2 and gpt-image-2.5 return 400 `invalid_input_fidelity_model`
+     * (verified 2026-09-09, despite the docs saying "1.5 and later"). Defaults to 'low'.
      */
     input_fidelity: z.enum(['high', 'low']).optional(),
     input_image_mask: z.object({
@@ -1499,8 +1604,8 @@ export namespace OpenAIWire_Responses_Tools {
     output_format: z.enum(['png', 'webp', 'jpeg']).optional(),
     /** Number of partial images to generate in streaming mode, from 0 (default) to 3. */
     partial_images: z.number().int().min(0).max(3).optional(),
-    /** Quality of the generated image. Defaults to 'auto' */
-    quality: z.enum(['low', 'medium', 'high', 'auto']).optional(),
+    /** Quality of the generated image. Defaults to 'auto' - which resolves to 'low' on simple prompts (verified 2026-09-09). 'xhigh'/'max' are gpt-image-2.5 and 2.6 only. */
+    quality: z.enum(['low', 'medium', 'high', 'xhigh', 'max', 'auto']).optional(),
     /** Default: auto */
     size: z.enum(['1024x1024', '1024x1536', '1536x1024', 'auto']).or(z.string()).optional(),
     // Not supported in the request, echoed by the API, but always 1
@@ -1518,6 +1623,11 @@ export namespace OpenAIWire_Responses_Tools {
         memory_limit: z.string().optional(), // e.g., "1g", "4g", "16g", "64g"
       }),
     ]).nullish(), // optional - if omitted, auto mode is used
+  });
+
+  // [xAI] X Search tool, as the response echoes it; the request side, with its options, is in xai.wiretypes
+  const XSearchTool_schema = z.object({
+    type: z.literal('x_search'),
   });
 
   // const FileSearchTool_schema = z.object({
@@ -1541,6 +1651,7 @@ export namespace OpenAIWire_Responses_Tools {
     WebSearchTool_schema,
     ImageGenerationTool_schema,
     CodeInterpreterTool_schema,
+    XSearchTool_schema, // [xAI]
     // FileSearchTool_schema, // OpenAI vector store - not implemented
     // MCPTool_schema,
     // ComputerUseTool_schema,
@@ -1598,6 +1709,7 @@ export namespace OpenAIWire_API_Responses {
 
     // configure reasoning
     reasoning: z.object({
+      context: z.enum(['auto', 'current_turn', 'all_turns']).nullish(), // [2026-02-24, OpenAI] how much prior reasoning the model consumes; 'all_turns' is gpt-5.4+ only (older models 400 with "Unsupported value")
       effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).nullish(), // defaults to 'none' for GPT-5.2, 'medium' for older; [2026-07-09, OpenAI] 'max' added with GPT-5.6
       mode: z.enum(['standard', 'pro']).nullish(), // [2026-07-09, OpenAI] GPT-5.6+: 'pro' performs additional model work, billed at standard token rates; orthogonal to effort
       summary: z.enum(['auto', 'concise', 'detailed']).nullish(),
@@ -1626,7 +1738,7 @@ export namespace OpenAIWire_API_Responses {
     // API options
     stream: z.boolean().nullish(),
     background: z.boolean().nullish(),
-    truncation: z.enum(['auto', 'disabled']).nullish(), // defaults to 'disabled', 'auto' drops input items in the middle of the conversation.
+    truncation: z.enum(['auto', 'disabled']).nullish(), // defaults to 'disabled' (over-window input fails); 'auto' drops items from the beginning, silently, and also cuts requests that fit (see LLM-openai-responses.md)
     include: z.array(z.enum([
       'web_search_call.action.sources', // get web search citations
       'code_interpreter_call.outputs', // get code execution logs and images
@@ -1636,10 +1748,10 @@ export namespace OpenAIWire_API_Responses {
       // 'computer_call_output.output.image_url',
     ])).optional(), // additional output to include in the response
     user: z.string().optional(), // stable identifier for your end-users
+    service_tier: OpenAIWire_ServiceTier_schema.nullish(), // [2026-09-03]
 
     // Unused
     // metadata: z.record(z.string(), z.any()).optional(), // set of 16 key-value pairs that can be attached to an object
-    // service_tier: z.enum(['auto', 'default', 'flex', 'priority']).nullish(),
     // prompt: z.object({ // reference to a prompt template and its variables
     //   id: z.string(),
     //   version: z.string().optional(),
@@ -1649,6 +1761,9 @@ export namespace OpenAIWire_API_Responses {
 
 
   /// Response
+
+  // the HTTP headers OpenAI copies into an in-band error object; any other shape is dropped, never a parse failure
+  const _errorHeaders_schema = z.record(z.string(), z.unknown()).nullish().catch(undefined);
 
 
   export type Response = z.infer<typeof Response_schema>;
@@ -1662,13 +1777,19 @@ export namespace OpenAIWire_API_Responses {
     incomplete_details: z.object({
       reason: z.union([z.enum(['max_output_tokens']), z.string()]),
     }).nullish(), // why the response is incomplete
-    error: z.object({ code: z.string(), message: z.string() }).nullish(), // (null)
+    error: z.object({ // every field tolerant: an odd value drops that field, never the vendor's error and the output beside it
+      code: z.string().nullish().catch(undefined), // 'unknown' when the preceding 'error' event had none
+      message: z.string().nullish().catch(undefined),
+      type: z.string().nullish().catch(undefined), // e.g. 'invalid_request_error', 'tokens'
+      param: z.string().nullish().catch(undefined),
+      headers: _errorHeaders_schema, // rate limits: 'retry-after', 'retry-after-ms'
+    }).nullish(), // (null)
 
     model: z.string(), // model used for the response
 
     // echo of requested tools but with all properties values - can be used by the parser to enrich hosted-tool messages
     // NOTE: .catch() gracefully degrades to undefined since this is a non-critical enrichment path
-    tools: z.array(OpenAIWire_Responses_Tools.Tool_schema).optional().catch((ctx) => {
+    tools: z.array(OpenAIWire_Responses_Tools.Tool_schema).nullish().catch((ctx) => { // [Responses-compatible relays, 2026-10] null
       console.warn('[DEV] AIX: OpenAI Responses: unable to parse echoed tools, ignoring:', { tools: ctx.value });
       return undefined;
     }),
@@ -1676,20 +1797,36 @@ export namespace OpenAIWire_API_Responses {
     output: z.array(OpenAIWire_Responses_Items.OutputItem_schema),
 
     usage: z.object({
-      input_tokens: z.number(),
+      input_tokens: z.number(), // inclusive of cached and written tokens
       input_tokens_details: z.object({
         cached_tokens: z.number().optional(),
+        cache_write_tokens: z.number().nullish(), // GPT-5.6+: written tokens (1.25x input; every cold prompt is written)
       }).optional(),
       output_tokens: z.number(),
       output_tokens_details: z.object({
         reasoning_tokens: z.number().optional(),
       }).optional(),
       total_tokens: z.number(),
+      // [xAI] exact charge (1 tick = 1e-10 USD) and per-tool call counts
+      cost_in_usd_ticks: z.number().nullish(),
+      server_side_tool_usage_details: z.object({
+        web_search_calls: z.number().nullish(),
+        x_search_calls: z.number().nullish(),
+      }).nullish(),
+    }).nullish(),
+
+    service_tier: OpenAIWire_ServiceTier_schema.nullish(), // the tier served ('default' on a downgrade); on streams already on 'response.created'
+    // [OpenAI] per-tool usage outside `usage`: web search calls bill per call; image_gen has its own token split (not priced yet)
+    tool_usage: z.object({
+      web_search: z.object({
+        num_requests: z.number().nullish(), // counts 'search' actions only (open_page is free)
+      }).nullish(),
     }).nullish(),
 
     // Echo State management & API options (with defaults)
     background: z.boolean().optional(), // (false)
-    store: z.boolean().optional(), // (true)
+    store: z.boolean() // (true)
+      .nullish(), // [Responses-compatible relays] null
 
     // NOTE: the following fields seem an exact echo of what's in the request - let's ignore these for now
     // instructions: z.string().nullable(), // null
@@ -1774,6 +1911,9 @@ export namespace OpenAIWire_API_Responses {
 
   const _PartIndexedEvent_schema = _OutputIndexedEvent_schema.extend({
     content_index: z.number(), // identifies the content part in the output item
+
+    // [Responses-compatible relays] absent on the content part events, where it is not read
+    item_id: z.string().optional(),
   });
 
   const ContentPartAddedEvent_schema = _PartIndexedEvent_schema.extend({
@@ -1794,6 +1934,9 @@ export namespace OpenAIWire_API_Responses {
   const OutputTextDoneEvent_schema = _PartIndexedEvent_schema.extend({
     type: z.literal('response.output_text.done'),
     text: z.string(),
+
+    // [Responses-compatible relays] absent here, sent on the deltas
+    content_index: z.number().optional(),
   });
 
   const OutputTextAnnotationAddedEvent_schema = _PartIndexedEvent_schema.extend({
@@ -2019,6 +2162,7 @@ export namespace OpenAIWire_API_Responses {
       message: z.string().nullish(),
       code: z.number().or(z.string()).nullish(),
       param: z.string().nullish(),
+      headers: _errorHeaders_schema,
     }).nullish(),
   });
 

@@ -2,18 +2,23 @@ import * as z from 'zod/v4';
 import { TRPCError } from '@trpc/server';
 
 import puppeteer, { Browser, BrowserContext, ScreenshotOptions } from 'puppeteer-core';
-import { default as TurndownService } from 'turndown';
-import { load as cheerioLoad } from 'cheerio';
+import { createDocument } from '@mixmark-io/domino';
 
 import { createTRPCRouter, publicProcedure } from '~/server/trpc/trpc.server';
 import { env } from '~/server/env.server';
 
 import { workerPuppeteerDownloadFileOrThrow } from './browse.files';
+import { documentToMarkdown, replaceNode, toAbsoluteUrl } from './browse.markdown';
 
 
 // configuration
 const DISABLE_FILE_DOWNLOADS = true;
 const WORKER_TIMEOUT = 20 * 1000; // 20 seconds
+const NEAR_EMPTY_TEXT_CHARS = 200; // less visible text after navigation: a bot challenge or an unrendered app shell
+const SCREENSHOT_TIMEOUT = 8 * 1000; // 8 seconds - a thumbnail is never worth the full protocol ceiling (WORKER_TIMEOUT + 2s)
+const MAX_REQUESTS_PER_CALL = 4; // the client sends 1
+const SCREENSHOT_MIN_SIDE = 16;
+const SCREENSHOT_MAX_SIDE = 2048;
 
 
 // Input schemas
@@ -28,15 +33,15 @@ const fetchPageInputSchema = z.object({
     wssEndpoint: z.string().trim().optional(),
   }),
   requests: z.array(z.object({
-    url: z.url(),
-    transforms: z.array(pageTransformSchema),
+    url: z.url({ protocol: /^https?$/ }), // web pages only: file:, chrome:, data: and javascript: would run on the browser host
+    transforms: z.array(pageTransformSchema).max(pageTransformSchema.options.length),
     allowFileDownloads: z.boolean().optional(),
     screenshot: z.object({
-      width: z.number(),
-      height: z.number(),
-      quality: z.number().optional(),
+      width: z.number().int().min(SCREENSHOT_MIN_SIDE).max(SCREENSHOT_MAX_SIDE),
+      height: z.number().int().min(SCREENSHOT_MIN_SIDE).max(SCREENSHOT_MAX_SIDE),
+      quality: z.number().int().min(1).max(100).optional(),
     }).optional(),
-  })),
+  })).min(1).max(MAX_REQUESTS_PER_CALL),
 });
 
 
@@ -163,8 +168,16 @@ async function workerPuppeteer(
       throw new Error('Browse service rate limited (429). Too many requests, please try again later.');
     if (errorMessage.includes('502') || errorMessage.includes('503') || errorMessage.includes('504'))
       throw new Error('Browse service temporarily unavailable. Please try again later.');
-    if (errorMessage.includes('ECONNREFUSED') || errorMessage.includes('ENOTFOUND'))
-      throw new Error('Browse service unreachable. The browser endpoint is not accessible.');
+    if (errorMessage.includes('ECONNREFUSED') || errorMessage.includes('ENOTFOUND')) {
+      // show only the host - the endpoint query string may carry credentials
+      let endpointHost = '';
+      try {
+        endpointHost = ` (${new URL(browserWSEndpoint).host})`;
+      } catch {
+        // unparsable endpoint: omit
+      }
+      throw new Error(`Browse service unreachable${endpointHost}. The browser endpoint is not accessible.`);
+    }
     // Re-throw with a cleaner message for other connection errors
     throw new Error(`Browse service connection failed: ${errorMessage || 'Unknown error'}`);
   }
@@ -178,6 +191,7 @@ async function workerPuppeteer(
   page.setDefaultNavigationTimeout(WORKER_TIMEOUT);
 
   // open url
+  const navigationStart = Date.now();
   try {
     const response = await page.goto(targetUrl, {
       waitUntil: 'networkidle0', // Wait until network is idle
@@ -224,6 +238,19 @@ async function workerPuppeteer(
     }
   }
 
+  // a near-empty page is a bot challenge or an unrendered app shell: wait for it to fill in (a challenge redirects to the real page),
+  // within what is left of the navigation budget, so the worker's worst case stays WORKER_TIMEOUT + SCREENSHOT_TIMEOUT
+  const budgetLeft = WORKER_TIMEOUT - (Date.now() - navigationStart);
+  if (result.stopReason !== 'error' && !result.file && budgetLeft > 0) {
+    const visibleTextLength = await page.evaluate(() => (document.body?.innerText || '').trim().length).catch(() => 0);
+    if (visibleTextLength < NEAR_EMPTY_TEXT_CHARS)
+      await page.waitForFunction(
+        (minChars: number) => (document.body?.innerText || '').trim().length >= minChars,
+        { timeout: budgetLeft, polling: 250 },
+        NEAR_EMPTY_TEXT_CHARS,
+      ).catch(() => { /* still empty: extract what is there */ });
+  }
+
   // Get the page title after successful navigation
   if (result.stopReason !== 'error' && !result.file) {
     try {
@@ -240,16 +267,15 @@ async function workerPuppeteer(
       for (const transform of transforms) {
         switch (transform) {
           case 'html':
-            result.content.html = cleanHtml(await page.content());
+            result.content.html = cleanHtml(await page.content(), page.url());
             break;
           case 'text':
             result.content.text = await page.evaluate(() => document.body.innerText || document.textContent || '');
             break;
           case 'markdown':
             const html = await page.content();
-            const cleanedHtml = cleanHtml(html);
-            const turndownService = new TurndownService({ headingStyle: 'atx' });
-            result.content.markdown = turndownService.turndown(cleanedHtml);
+            const cleanedHtml = cleanHtml(html, page.url());
+            result.content.markdown = documentToMarkdown(createDocument(cleanedHtml));
             break;
         }
       }
@@ -260,58 +286,97 @@ async function workerPuppeteer(
     result.error = '[Puppeteer] ' + (error?.message || error?.toString() || 'Unknown content error');
   }
 
-  // get a screenshot of the page
-  try {
-    if (screenshotOptions?.width && screenshotOptions?.height && !result.file) {
-      const { width, height, quality } = screenshotOptions;
-      const scale = Math.round(100 * width / 1024) / 100;
+  /**
+   * Get a screenshot of the page - fully best-effort: the page content is already extracted and
+   * returned either way, so a failure here is a recovered condition (warn, never error).
+   * The thumbnail gets its OWN budget instead of inheriting the 22s protocol ceiling, and the
+   * losing promise is always caught - a late ProtocolError must never surface as an unhandled rejection.
+   */
+  if (screenshotOptions?.width && screenshotOptions?.height && !result.file) {
+    const { width, height, quality } = screenshotOptions;
+    const scale = Math.round(100 * width / 1024) / 100;
+    const imageType: ScreenshotOptions['type'] = 'webp';
+    const mimeType = `image/${imageType}`;
 
-      await page.setViewport({
-        width: width / scale,
-        height: height / scale,
-        deviceScaleFactor: scale,
-      });
+    let budgetTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+    let budgetExpired = false;
 
-      const imageType: ScreenshotOptions['type'] = 'webp';
-      const mimeType = `image/${imageType}`;
+    const dataString = await Promise.race([
 
-      const dataString = await page.screenshot({
-        type: imageType,
-        encoding: 'base64',
-        clip: { x: 0, y: 0, width: width / scale, height: height / scale },
-        ...(quality && { quality }),
-      }) as string;
+      // capture (viewport included: setViewport forces the relayout that makes captureScreenshot slow)
+      (async () => {
+        await page.setViewport({
+          width: width / scale,
+          height: height / scale,
+          deviceScaleFactor: scale,
+        });
+        return await page.screenshot({
+          type: imageType,
+          encoding: 'base64',
+          clip: { x: 0, y: 0, width: width / scale, height: height / scale },
+          ...(quality && { quality }),
+        }) as string;
+      })().catch((error: any) => {
+        if (!budgetExpired) console.warn(`workerPuppeteer: screenshot skipped - ${_shortError(error)}`);
+        return null;
+      }),
 
+      // budget
+      new Promise<null>(resolve => {
+        budgetTimer = setTimeout(() => {
+          budgetExpired = true;
+          console.warn(`workerPuppeteer: screenshot skipped - over the ${SCREENSHOT_TIMEOUT}ms budget`);
+          resolve(null);
+        }, SCREENSHOT_TIMEOUT);
+      }),
+
+    ]);
+    clearTimeout(budgetTimer);
+
+    if (dataString)
       result.screenshot = {
         imgDataUrl: `data:${mimeType};base64,${dataString}`,
         mimeType,
         width,
         height,
       };
-    }
-  } catch (error: any) {
-    console.error('workerPuppeteer: page.screenshot', error);
   }
 
-  // Cleanup: close everything in reverse order
+  // Cleanup: close everything in reverse order - pure best-effort (the result is already complete)
   await page.close().catch((error) =>
-    console.error('workerPuppeteer: page.close error', { error }));
+    console.warn(`workerPuppeteer: page.close failed - ${_shortError(error)}`));
 
   if (incognitoContext) await incognitoContext.close().catch((error) =>
-    console.error('workerPuppeteer: context.close error', { error }));
+    console.warn(`workerPuppeteer: context.close failed - ${_shortError(error)}`));
 
   if (!isLocalBrowser) await browser.disconnect().catch((error) =>
-    console.error('workerPuppeteer: browser.disconnect error', { error }));
+    console.warn(`workerPuppeteer: browser.disconnect failed - ${_shortError(error)}`));
   else await browser.close().catch((error) =>
-    console.error('workerPuppeteer: browser.close error', { error }));
+    console.warn(`workerPuppeteer: browser.close failed - ${_shortError(error)}`));
 
   return result;
 }
 
 
-function cleanHtml(html: string): string {
+/** One line, no stack: these are recovered conditions and must not read as runtime errors. */
+function _shortError(error: any): string {
+  const name = error?.name || 'Error';
+  const message = (error?.message || '').split('\n')[0].trim();
+  return message ? `${name}: ${message}` : name;
+}
+
+
+const CLEAN_HTML_MAX_CHARS = 5_000_000;
+
+function cleanHtml(html: string, pageUrl?: string): string {
+  // bound parse/serialize cost on attacker-controlled pages
+  if (html.length > CLEAN_HTML_MAX_CHARS)
+    html = html.slice(0, CLEAN_HTML_MAX_CHARS);
+
   try {
-    const _C = cheerioLoad(html);
+    const doc = createDocument(html);
+    const all = (selector: string) => Array.from(doc.querySelectorAll(selector));
+    const toAbsolute = (url: string) => toAbsoluteUrl(url, pageUrl);
 
     // 1. --unwanted elements
     const unwantedSelectors = [
@@ -330,7 +395,9 @@ function cleanHtml(html: string): string {
       '[aria-hidden="true"]',
       '[hidden]',
       '[style*="display: none"]',
+      '[style*="display:none"]',
       '[style*="visibility: hidden"]',
+      '[style*="visibility:hidden"]',
 
       // tracking and analytics
       '[data-analytics]',
@@ -340,7 +407,7 @@ function cleanHtml(html: string): string {
       // meta elements except essential ones
       'meta:not([charset], [name="viewport"], [name="description"])',
     ].join(', ');
-    _C(unwantedSelectors).remove();
+    all(unwantedSelectors).forEach(el => el.remove());
 
     // 2. --unwanted attributes tag-specific
     const tagSpecificAttrs: Record<string, string[]> = {
@@ -360,10 +427,8 @@ function cleanHtml(html: string): string {
       figcaption: [],
     };
     const commonAttrs = ['id', 'lang'];
-    _C('*').each(function() {
-      const el = _C(this);
-      if (!('tagName' in this)) return;
-      const tagName = this.tagName?.toLowerCase() || '';
+    for (const el of all('*')) {
+      const tagName = el.localName.toLowerCase();
 
       // Get allowed attributes for this tag
       const allowedAttrs = new Set([
@@ -371,24 +436,31 @@ function cleanHtml(html: string): string {
         ...commonAttrs,
       ]);
 
+      // code blocks keep their language-* class, which names the markdown fence
+      const codeLanguage = (tagName === 'pre' || tagName === 'code') ? el.getAttribute('class')?.match(/\b(?:language|lang)-[\w+#-]+/)?.[0] : undefined;
+
       // -all non-allowed attributes
-      const attribs = Object.keys(this.attribs || {});
-      attribs.forEach(attr => {
+      for (const attr of el.getAttributeNames())
         if (!allowedAttrs.has(attr.toLowerCase()))
-          el.removeAttr(attr);
-      });
+          el.removeAttribute(attr);
+
+      if (codeLanguage)
+        el.setAttribute('class', codeLanguage);
+      const src = el.getAttribute('src');
+      if (src)
+        el.setAttribute('src', toAbsolute(src));
 
       // cleanup href attributes on anchors
       if (tagName === 'a') {
-        const href = el.attr('href');
+        const href = el.getAttribute('href');
         if (href) {
           // -javascript: links
           if (href.toLowerCase().startsWith('javascript:'))
-            el.removeAttr('href');
-          // -tracking parameters
-          else if (href.includes('?')) {
+            el.removeAttribute('href');
+          // -tracking parameters, on web links only: mailto:, tel: and other schemes keep their query as written (their origin is 'null')
+          else if (href.includes('?') && /^https?:/i.test(toAbsolute(href))) {
             try {
-              const url = new URL(href);
+              const url = new URL(toAbsolute(href));
               const cleanParams = new URLSearchParams();
               url.searchParams.forEach((value, key) => {
                 // keep only essential query parameters
@@ -398,68 +470,86 @@ function cleanHtml(html: string): string {
               const cleanHref = `${url.origin}${url.pathname}${
                 cleanParams.toString() ? '?' + cleanParams.toString() : ''
               }${url.hash}`;
-              el.attr('href', cleanHref);
+              el.setAttribute('href', cleanHref);
             } catch (e) {
               // If URL parsing fails, keep original href
             }
           }
+          else
+            el.setAttribute('href', toAbsolute(href));
         }
       }
-    });
+    }
 
     // 3. --comments
-    _C('*').contents().filter(function() {
-      return this.type === 'comment';
-    }).remove();
+    for (const el of all('*'))
+      for (const node of Array.from(el.childNodes))
+        if (node.nodeType === node.COMMENT_NODE)
+          node.remove();
 
     // 4. --empty element
     const preserveTags = new Set([
       'img', 'br', 'hr', 'input', 'source', 'meta', 'link',
       'area', 'base', 'col', 'embed', 'param', 'track', 'wbr',
+      'td', 'th', // an empty cell holds its column: removing it shifts the rest of the row left
     ]);
-    _C('*').each(function() {
-      const $el = _C(this);
-      if (!('tagName' in this)) return;
-      const tagName = this.tagName?.toLowerCase() || '';
+    for (const el of all('*')) {
+      const tagName = el.localName.toLowerCase();
       const hasContent =
-        $el.text().trim() ||
-        $el.find('img, video, audio, iframe, canvas, svg').length ||
+        el.textContent?.trim() ||
+        el.querySelector('img, video, audio, iframe, canvas, svg') ||
         preserveTags.has(tagName) ||
-        (tagName === 'a' && $el.attr('href'));
+        (tagName === 'a' && el.getAttribute('href'));
 
-      if (!hasContent && !$el.children().length)
-        $el.remove();
-    });
+      if (!hasContent && !el.children.length)
+        el.remove();
+    }
 
     // 5. simplify nested structure
-    _C('div > div:only-child, section > section:only-child').each(function() {
-      const $parent = _C(this).parent();
-      if ($parent.children().length === 1)
-        $parent.replaceWith(_C(this));
-    });
+    for (const el of all('div > div:only-child, section > section:only-child')) {
+      const parent = el.parentElement;
+      // only when the child is all there is: .children counts elements, and the parent's own text would be dropped with it
+      if (parent?.children.length === 1 && !Array.from(parent.childNodes).some(node => node.nodeType === node.TEXT_NODE && node.nodeValue?.trim()))
+        replaceNode(parent, [el]);
+    }
 
     // 6. div to paragraph conversion
-    _C('div').each(function() {
-      const $div = _C(this);
-      const hasBlockElements = $div.children('div, p, section, article, aside, header, footer, nav').length > 0;
-      if (!hasBlockElements && $div.text().trim())
-        $div.replaceWith(`<p>${$div.html()}</p>`);
-    });
-
-    // 7. clean up whitespace
-    _C('*').each(function() {
-      if (this.type === 'text') {
-        const text = _C(this).text().trim().replace(/\s+/g, ' ');
-        if (text) _C(this).text(text);
+    const blockTags = new Set(['div', 'p', 'section', 'article', 'aside', 'header', 'footer', 'nav']);
+    for (const div of all('div')) {
+      const hasBlockElements = Array.from(div.children).some(child => blockTags.has(child.localName));
+      if (!hasBlockElements && div.textContent?.trim()) {
+        // re-parse as markup rather than moving nodes: the parser closes the <p> around block-level content
+        const template = doc.createElement('template');
+        template.innerHTML = `<p>${div.innerHTML}</p>`;
+        replaceNode(div, Array.from(template.content.childNodes));
       }
-    });
+    }
 
-    // 8. format final output
-    return _C.html()
+    // 7. clean up whitespace (text nodes, outside preformatted content)
+    for (const el of all('*:not(pre, pre *, textarea)'))
+      for (const node of Array.from(el.childNodes))
+        if (node.nodeType === node.TEXT_NODE && node.nodeValue)
+          node.nodeValue = node.nodeValue.replace(/\s+/g, ' ');
+    // line breaks in code become newlines: turndown reads a code block's text, where a <br> leaves no trace
+    for (const br of all('pre br'))
+      replaceNode(br, [doc.createTextNode('\n')]);
+
+    // 8. format final output: doctype, top-level comments, <html>
+    const serialized = Array.from(doc.childNodes, node =>
+      node === doc.doctype ? `<!DOCTYPE ${doc.doctype.name}>`
+        : node === doc.documentElement ? doc.documentElement.outerHTML
+          : node.nodeType === node.COMMENT_NODE ? `<!--${node.nodeValue}-->` : '',
+    ).join('');
+    // preformatted blocks sit out the whitespace pass behind tag-shaped placeholders, keeping code indentation
+    const preformatted: string[] = [];
+    return serialized
+      .replace(/<(pre|textarea)\b[^>]*>[\s\S]*?<\/\1>/g, block => `<\u0000${preformatted.push(block) - 1}\u0000>`)
       .replace(/>\s+</g, '>\n<')
       .replace(/\n\s+/g, '\n')
-      .replace(/^\s+|\s+$/gm, '')
+      .split('\n').map(line => line.trim()).join('\n')
       .replace(/\n{3,}/g, '\n\n')
+      // eslint-disable-next-line no-control-regex -- NUL never survives HTML parsing, so the placeholder cannot collide with page text
+      .replace(/<\u0000(\d+)\u0000>/g, (_, index: string) => preformatted[Number(index)])
       .trim();
 
   } catch (error) {

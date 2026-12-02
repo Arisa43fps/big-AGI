@@ -154,7 +154,7 @@ https://github.com/enricoros/big-AGI/assets/1590910/a6b8e172-0726-4b03-a5e5-10cf
 - **Model Options Shortcut**: Quick adjust with `Ctrl+Shift+O`
 - Optimized Voice Input and Performance
 - Latest Ollama models
-- For developers: **Password Protection**: HTTP Basic Auth. [Learn How](https://github.com/enricoros/big-agi/blob/main/docs/deploy-authentication.md)
+- For developers: **Password Protection**: HTTP Basic Auth. [Learn How](https://big-agi.com/docs/self-host-configuration#keys-and-access-control)
 
 ### What's New in 1.6.0 - Nov 28, 2023 · Surf's Up
 
@@ -176,7 +176,6 @@ https://github.com/enricoros/big-AGI/assets/1590910/a6b8e172-0726-4b03-a5e5-10cf
 - **OpenAI 1106 Chat Models**: Experience the cutting-edge capabilities of the latest OpenAI models
 - **SDXL Support**: Enhance your image generation with SDXL support for Prodia
 - **Cloudflare OpenAI API Gateway**: Integrate with Cloudflare for a robust API gateway
-- **Helicone for Anthropic**: Utilize Helicone's tools for Anthropic models
 
 For Developers:
 
@@ -252,5 +251,4 @@ For Developers:
 - Real-time streaming of AI responses ⚡
 - **Voice Input** 🎙️ - works great on Chrome / Windows
 - Integration: **[Paste.gg](../docs/pixels/feature_paste_gg.png)** integration for chat sharing 📥
-- Integration: **[Helicone](https://www.helicone.ai/)** integration for API observability 📊
 - 🌙 Dark model - Wide mode ⛶

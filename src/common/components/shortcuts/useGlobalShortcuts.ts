@@ -29,16 +29,19 @@ export interface ShortcutDefinition {
 }
 
 export interface ShortcutObject extends ShortcutDefinition {
-  disabled?: boolean;
-  skipIfInput?: boolean; // skip if a text input, textarea, contenteditable (or child thereof) is focused
+  disabled?: boolean; // shown greyed; still wins its combo, consuming the key without acting
+  skipIfInput?: boolean; // UNUSED - skip if a text input, textarea, contenteditable (or child thereof) is focused
+  /** Eligible only while focus is contained in this element (checked at press time, like skipIfInput). Unmounted ref = never eligible. */
+  focusWithin?: React.RefObject<HTMLElement>;
   action: (() => void) | '_specialPrintShortcuts';
+  startDecoratorIcon?: typeof SvgIcon;
   endDecoratorIcon?: typeof SvgIcon;
-  level?: number; // if set, it will exclusively show icons at that level of priority and hide the others
+  level?: number; // handler precedence (desc; ties: focus-scoped first); the bar shows each combo's winning entry
 }
 
 
 /**
- * Hook to register global shortcuts for a specific group.
+ * Register global shortcuts per hook instance. The group name is a debug label shared by instances.
  *
  * Important notes below:
  * - [MAC only] the Alt key is ignored even if defined in the shortcut
@@ -46,7 +49,10 @@ export interface ShortcutObject extends ShortcutDefinition {
  * - stabilize the shortcuts definition (e.g. React.useMemo()) to avoid re-registering the shortcuts at every render
  *
  */
-export const useGlobalShortcuts = (groupId: string, shortcuts: ShortcutObject[]) => {
+export const useGlobalShortcuts = (groupName: string, shortcuts: ShortcutObject[]) => {
+  const reactId = React.useId();
+  const groupId = `${groupName}.${reactId}`;
+
   React.useEffect(() => {
     const { setGroupShortcuts, removeGroup } = useGlobalShortcutsStore.getState();
 

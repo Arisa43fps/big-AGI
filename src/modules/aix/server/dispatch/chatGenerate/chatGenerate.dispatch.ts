@@ -1,8 +1,9 @@
 import { ANTHROPIC_API_PATHS, anthropicAccess, anthropicBetaFeatures } from '~/modules/llms/server/anthropic/anthropic.access';
-import { OPENAI_API_PATHS, openAIAccess } from '~/modules/llms/server/openai/openai.access';
+import { DEEPSEEK_API_PATHS, OPENAI_API_PATHS, openAIAccess, OpenAIDialects } from '~/modules/llms/server/openai/openai.access';
 import { bedrockAccessAsync, bedrockResolveRegion, bedrockURLMantle, bedrockURLRuntime } from '~/modules/llms/server/bedrock/bedrock.access';
 import { geminiAccess } from '~/modules/llms/server/gemini/gemini.access';
 import { ollamaAccess } from '~/modules/llms/server/ollama/ollama.access';
+import { llmsDeepseekWire } from '~/modules/llms/shared/llm.isomorphic';
 
 import { fetchResponseOrTRPCThrow, TRPCFetcherError } from '~/server/trpc/trpc.router.fetchers';
 
@@ -14,56 +15,89 @@ import { GeminiInteractionsWire_API_Interactions } from '../wiretypes/gemini.int
 
 import { aixAnthropicHostedFeatures, aixToAnthropicMessageCreate } from './adapters/anthropic.messageCreate';
 import { aixToBedrockConverse } from './adapters/bedrock.converse';
+import { aixToDeepseekMessageCreate } from './adapters/deepseek.messageCreate';
 import { aixToGeminiGenerateContent } from './adapters/gemini.generateContent';
 import { aixToGeminiInteractionsCreate } from './adapters/gemini.interactionsCreate';
 import { aixToOpenAIChatCompletions } from './adapters/openai.chatCompletions';
-import { aixToOpenAIResponses } from './adapters/openai.responsesCreate';
+import { aixToOpenAIResponses, openAIDialectToRspVendor } from './adapters/openai.responsesCreate';
+import { OpenAIContainerKeepAlive } from './adapters/openai.companion-containerKeepAlive';
 import { aixToXAIResponses } from './adapters/xai.responsesCreate';
 
 import type { IParticleTransmitter } from './parsers/IParticleTransmitter';
-import { createAnthropicFileInlineTransform } from './parsers/anthropic.transform-fileInline';
-import { createAnthropicMessageParser, createAnthropicMessageParserNS } from './parsers/anthropic.parser';
+import { createAnthropicFileInlineCompanion } from './parsers/anthropic.companion-fileInline';
+import { anthropicThinkingOrigins, createAnthropicMessageParser, createAnthropicMessageParserNS } from './parsers/anthropic.parser';
 import { createBedrockConverseParserNS, createBedrockConverseStreamParser } from './parsers/bedrock-converse.parser';
+import { createDeepseekMessagesParser } from './parsers/deepseek.messages.parser';
 import { createGeminiGenerateContentResponseParser } from './parsers/gemini.parser';
 import { createGeminiInteractionsParserNS, createGeminiInteractionsParserSSE } from './parsers/gemini.interactions.parser';
-import { createGeminiInteractionsUsageBackfillTransform } from './parsers/gemini.interactions.transform-usageBackfill';
+import { createGeminiInteractionsUsageBackfillCompanion } from './parsers/gemini.interactions.companion-usageBackfill';
 import { createOpenAIChatCompletionsChunkParser, createOpenAIChatCompletionsParserNS } from './parsers/openai.parser';
 import { createOpenAIResponseParserNS, createOpenAIResponsesEventParser } from './parsers/openai.responses.parser';
 
 
 // -- Dispatch types --
 
+/** OpenAI-compatible dialects that serve ONLY the Responses API (every model), regardless of the per-model vndOaiResponsesAPI flag */
+const RESPONSES_ONLY_DIALECTS: ReadonlySet<OpenAIDialects> = new Set<OpenAIDialects>([
+  'metaai', // Meta Muse models: Responses is the only Meta surface carrying reasoning across turns
+  'sakanaai', // Sakana Fugu models: tools, multimodal, reasoning
+  'xai', // all xAI models (own adapter)
+]);
+
+
 export type ChatGenerateDispatch = {
   request: ChatGenerateDispatchRequest;
   /** Used by dialects that need multi-step I/O. The returned response is consumed normally via demuxerFormat/chatGenerateParse */
   customConnect?: (signal: AbortSignal) => Promise<Response>;
+  /** the connect runs once: a retried request would repeat a side effect upstream (a second billable run) */
+  connectNoRetry?: true;
   bodyTransform?: AixDemuxers.StreamBodyTransform;
   /** Source of truth for the consumer mode: null = NS */
   demuxerFormat: null | AixDemuxers.StreamDemuxerFormat;
   chatGenerateParse: ChatGenerateParseFunction;
-  particleTransform?: ChatGenerateParticleTransformFunction;
+  /** attachments living for this dispatch: lifecycle hooks and 1:1 particle mappers, in order (see ChatGenerateDispatchCompanion) */
+  companions?: ChatGenerateDispatchCompanion[];
+  /** what this request leaves out of what the user set (a tool the model cannot take): sent before any content, once per message */
+  notices?: ChatGenerateDispatchNotice[];
 };
+
+/** A notice about the request itself: always an input transform, so it is stored and shown as one (it yields to an error card) */
+export type ChatGenerateDispatchNotice = Extract<AixWire_Particles.PartParticleOp, { p: 'vnt', nt: 'input-transform' }>;
 
 export type ChatGenerateDispatchRequest =
   | { url: string, headers: HeadersInit, method: 'POST', body: object }
   | { url: string, headers: HeadersInit, method: 'GET' };
 
 export type ChatGenerateParseContext = {
-  retriesAvailable: boolean;
+  // whether the operation retrier has attempts left for an error of this class: the HTTP(-equivalent) status, or the upstream code when
+  // one has a profile of its own (upstreamRetryProfile) - parsers throw OperationRetrySignal only if true, carrying the same status and code
+  hasRetriesForHttpStatus: (httpStatus?: number, upstreamCode?: string) => boolean;
 };
 
-export type ChatGenerateParseFunction = (partTransmitter: IParticleTransmitter, eventData: string, eventName?: string, context?: ChatGenerateParseContext) => void;
+export type ChatGenerateParseFunction = ((partTransmitter: IParticleTransmitter, eventData: string, eventName?: string, context?: ChatGenerateParseContext) => void) & {
+  /**
+   * Called once when the read is over, before the end is sent: a parser that kept an event aside for the next one states it now.
+   * `closed`: the service closed the body with no end from the dialect (not a read that threw, not an abort)
+   */
+  onReadEnd?: (partTransmitter: IParticleTransmitter, closed: boolean) => void;
+};
 
 /**
- * 1->1 particle transform applied by the executor to every emitted particle.
- * Return the input for pass-through, or a new particle to replace it.
- * Thrown errors are caught by the executor and fall back to the original particle.
+ * A dispatch companion: an attachment that lives for one dispatch. In array order, the executor runs `onStart` before
+ * connecting, maps every emitted particle 1:1 through `onParticle` (return the input to pass it through), and runs `onEnd`
+ * in `finally` on every exit: normal end, a thrown retry or continuation signal, a consumer closing the generator. Hooks are
+ * best effort: a throw is logged and never ends the dispatch; a throwing `onParticle` passes its particle through unchanged.
  *
- * Set `csfUnsafe` to true if the transform cannot be performed by CSF (e.g. relies on
- * relies on server-side fetch. The CSF entry point strips these transforms and delegates to the
- * ContentReassembler's transforms instead (which shall operate on the same particles).
+ * `csfUnsafe` marks a companion the browser cannot run (e.g. it fetches vendor files that block CORS): the CSF entry strips it
+ * and the ContentReassembler's client transforms take over on the same particles.
  */
-export type ChatGenerateParticleTransformFunction = ((particle: AixWire_Particles.ChatGenerateOp) => Promise<AixWire_Particles.ChatGenerateOp>) & { csfUnsafe?: true };
+export type ChatGenerateDispatchCompanion = {
+  name: string;
+  csfUnsafe?: true;
+  onStart?: (intakeAbortSignal: AbortSignal) => void;
+  onParticle?: (particle: AixWire_Particles.ChatGenerateOp) => AixWire_Particles.ChatGenerateOp | Promise<AixWire_Particles.ChatGenerateOp>;
+  onEnd?: () => void;
+};
 
 
 // -- Specialized Implementations -- Core of Server-side AI Vendors abstraction --
@@ -80,7 +114,7 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
       const hostedFeatures = aixAnthropicHostedFeatures(model, chatGenerate);
 
       // Build the request body from model + chat parameters
-      const anthropicBody = aixToAnthropicMessageCreate(model, chatGenerate, streaming, hostedFeatures);
+      const anthropicBody = aixToAnthropicMessageCreate('anthropic', model, chatGenerate, streaming, hostedFeatures);
 
       // [Anthropic, 2026-02-01] Service-level inference geo routing (e.g. "us")
       if (access.anthropicInferenceGeo)
@@ -93,11 +127,11 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
           body: anthropicBody,
         },
         demuxerFormat: streaming ? 'fast-sse' : null,
-        chatGenerateParse: streaming ? createAnthropicMessageParser() : createAnthropicMessageParserNS(),
-        particleTransform: !model.vndAntTransformInlineFiles ? undefined : createAnthropicFileInlineTransform(
+        chatGenerateParse: (streaming ? createAnthropicMessageParser : createAnthropicMessageParserNS)(() => anthropicThinkingOrigins(chatGenerate.chatSequence, anthropicBody.messages)),
+        companions: !model.vndAntTransformInlineFiles ? undefined : [createAnthropicFileInlineCompanion(
           anthropicAccess(access, ANTHROPIC_API_PATHS.files, hostedFeatures),
-          model.vndAntTransformInlineFiles === 'inline-file-and-delete',
-        ),
+          model.vndAntTransformInlineFiles,
+        )],
       };
     }
 
@@ -125,8 +159,11 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
           const invokeUrl = bedrockURLRuntime(bedrockResolveRegion(access), model.id, 'invoke', streaming);
 
           // body
-          const bedrockHostedFeatures = aixAnthropicHostedFeatures(model, chatGenerate);
-          const bedrockAnthropicBody: Record<string, any> = aixToAnthropicMessageCreate(model, chatGenerate, streaming, bedrockHostedFeatures);
+          const bedrockHostedFeatures = aixAnthropicHostedFeatures(model, chatGenerate, 'bedrock');
+          // NOTE: the 'bedrock' target already removed the fields Bedrock's schema rejects (effort, speed).
+          // What's left below is envelope translation only: the Anthropic schema requires these, Bedrock
+          // carries the same information in the URL/body instead - so they cannot be dropped adapter-side.
+          const bedrockAnthropicBody: Record<string, any> = aixToAnthropicMessageCreate('bedrock', model, chatGenerate, streaming, bedrockHostedFeatures);
           delete bedrockAnthropicBody.model; // model in path
           delete bedrockAnthropicBody.stream; // streaming behavior in path
           // headers['anthropic-version'] -> body
@@ -144,7 +181,7 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
             },
             bodyTransform: streaming ? 'aws-eventstream-binary' : null,
             demuxerFormat: streaming ? 'fast-sse' : null,
-            chatGenerateParse: streaming ? createAnthropicMessageParser() : createAnthropicMessageParserNS(),
+            chatGenerateParse: (streaming ? createAnthropicMessageParser : createAnthropicMessageParserNS)(() => anthropicThinkingOrigins(chatGenerate.chatSequence, bedrockAnthropicBody.messages)),
           };
 
         // [Bedrock Mantle] OpenAI Chat Completions-compatible API for non-Anthropic models
@@ -159,6 +196,22 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
             },
             demuxerFormat: streaming ? 'fast-sse' : null,
             chatGenerateParse: streaming ? createOpenAIChatCompletionsChunkParser() : createOpenAIChatCompletionsParserNS(),
+          };
+
+        // [Bedrock Mantle Responses] OpenAI Responses-compatible API - required by OpenAI frontier models (GPT-5.4+), which reject Chat Completions
+        // NOTE: these models live on the '/openai/v1/responses' path, distinct from the '/v1/responses' path used by other models (per AWS model cards)
+        case 'mantle-responses':
+          const mantleResponsesUrl = bedrockURLMantle(bedrockResolveRegion(access), '/openai/v1/responses');
+          // speaks the 'openai' dialect but is not OpenAI: it cannot resolve OpenAI's code-interpreter container, so code cells replay container-free
+          const mantleResponsesBody = aixToOpenAIResponses('openai', { ...model, vndOaiContainerId: undefined }, chatGenerate, streaming, false /* no reattach support for the bedrock dialect, don't store upstream */);
+          return {
+            request: {
+              ...await bedrockAccessAsync(access, 'POST', mantleResponsesUrl, mantleResponsesBody),
+              method: 'POST',
+              body: mantleResponsesBody,
+            },
+            demuxerFormat: streaming ? 'fast-sse' : null,
+            chatGenerateParse: streaming ? createOpenAIResponsesEventParser('openai') : createOpenAIResponseParserNS('openai'),
           };
 
         default:
@@ -187,19 +240,17 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
         };
         return {
           request,
-          // Custom-connect so we can neutralize the outer retrier on HTTP errors: a retried POST would create a second (billable) Deep Research interaction upstream
-          customConnect: (signal) => fetchResponseOrTRPCThrow({ ...request, signal, name: 'Aix.Gemini.Interactions.create', throwWithoutName: true })
-            .catch((error: any) => {
-              if (signal.aborted) throw error; // preserve abort identity for the executor's abort classifier
-              throw new Error(`Gemini Interactions POST: ${error?.message || 'upstream error'}`); // rewrapping TRPCFetcherError as plain Error makes the retrier treat it as non-retryable
-            }),
+          // No connect retry: a retried POST would create a second (billable) Deep Research interaction upstream. The fetcher's
+          // error reaches the executor as is, so a 400/401/429 is an HTTP failure with its facts
+          customConnect: (signal) => fetchResponseOrTRPCThrow({ ...request, signal, name: 'Aix.Gemini.Interactions.create', throwWithoutName: true }),
+          connectNoRetry: true,
           /** Upstream hardcodes stream=true + background=true (required by deep-research agents) and has no non-streaming alternative. */
           demuxerFormat: 'fast-sse',
           chatGenerateParse: createGeminiInteractionsParserSSE(requestedModelName),
           // [2026-06-26, Interactions BUG] Interations Deep Research only: the live `interaction.completed` event omits `usage`,
           // so backfill token counts via a one-shot GET of the stored interaction. POST path ONLY - reattach/resume/recover
           // read the stored resource directly (usage already present), so they need no backfill.
-          particleTransform: createGeminiInteractionsUsageBackfillTransform(access),
+          companions: [createGeminiInteractionsUsageBackfillCompanion(access)],
         };
       }
 
@@ -247,8 +298,11 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
     case 'groq':
     case 'lmstudio':
     case 'localai':
+    case 'metaai':
     case 'mistral':
+    case 'modular':
     case 'moonshot':
+    case 'nvidianim':
     case 'openai':
     case 'openrouter':
     case 'perplexity':
@@ -257,36 +311,51 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
     case 'xai':
     case 'zai':
 
-      // newer: OpenAI Responses API, for models that support it and all XAI/Sakana models
-      const isSakanaModel = dialect === 'sakanaai'; // All Sakana Fugu models use the Responses API (tools, multimodal, reasoning)
-      const isXAIModel = dialect === 'xai'; // All XAI models are accessed via Responses now
-      const isResponsesAPI = !!model.vndOaiResponsesAPI || isSakanaModel || isXAIModel;
+      // [DeepSeek Messages] DeepSeek's own host speaks Anthropic Messages. Chat Completions, below, stays for custom hosts
+      // and as the way back: the service's API Protocol decides, with the host (llmsDeepseekWire)
+      if (dialect === 'deepseek' && llmsDeepseekWire(access.dsProtocol, access.oaiHost) === 'messages')
+        return {
+          request: {
+            ...openAIAccess(access, model.id, DEEPSEEK_API_PATHS.messages),
+            method: 'POST',
+            body: aixToDeepseekMessageCreate(model, chatGenerate, streaming),
+          },
+          demuxerFormat: streaming ? 'fast-sse' : null,
+          chatGenerateParse: createDeepseekMessagesParser(streaming),
+        };
+
+      // newer: OpenAI Responses API - per model (vndOaiResponsesAPI) or for the dialects served on Responses only
+      const isResponsesAPI = !!model.vndOaiResponsesAPI || RESPONSES_ONLY_DIALECTS.has(dialect);
       if (isResponsesAPI) {
+        // parser namespace for the reasoning continuity blobs (vendor-private keys + server-side ids), see the note below
+        const responsesVendor = openAIDialectToRspVendor(dialect);
+        /**
+         * xAI uses its own Responses API adapter.
+         *
+         * Key differences from OpenAI Responses API:
+         * - No 'instructions' field - system content prepended to first user message
+         * - xAI-native tools: web_search, x_search, code_execution
+         * - Tool calls come in single chunks
+         *
+         * Note: Response format is compatible with OpenAI parser.
+         */
+        const openAIResponsesBody = dialect !== 'xai' ? aixToOpenAIResponses(dialect, model, chatGenerate, streaming, enableResumability) : null;
+        const responsesBody = openAIResponsesBody ?? aixToXAIResponses(model, chatGenerate, streaming, enableResumability); // xAI has its own Responses adapter
         return {
           request: {
             ...openAIAccess(access, model.id, OPENAI_API_PATHS.responses),
             method: 'POST',
-            /**
-             * xAI uses its own Responses API adapter.
-             *
-             * Key differences from OpenAI Responses API:
-             * - No 'instructions' field - system content prepended to first user message
-             * - xAI-native tools: web_search, x_search, code_execution
-             * - Tool calls come in single chunks
-             *
-             * Note: Response format is compatible with OpenAI parser.
-             */
-            body: isXAIModel
-              ? aixToXAIResponses(model, chatGenerate, streaming, enableResumability)
-              : aixToOpenAIResponses(dialect, model, chatGenerate, streaming, enableResumability),
+            body: responsesBody,
           },
           demuxerFormat: streaming ? 'fast-sse' : null,
           // IMPORTANT: tag the parser with the actual vendor so reasoning continuity blobs
           // (encrypted_content + rs_... id) land in the matching _vnd namespace and never leak
           // across providers (different keys + different server-side state).
           chatGenerateParse: streaming
-            ? createOpenAIResponsesEventParser(isXAIModel ? 'xai' : 'openai')
-            : createOpenAIResponseParserNS(isXAIModel ? 'xai' : 'openai'),
+            ? createOpenAIResponsesEventParser(responsesVendor)
+            : createOpenAIResponseParserNS(responsesVendor),
+          // [OpenAI] a pro-mode run with the sandbox declared outlives its containers' 20 minute idle expiry: keep them alive (#1211) - native dialect only, the others serve no containers API
+          ...(dialect === 'openai' && openAIResponsesBody && OpenAIContainerKeepAlive.applies(openAIResponsesBody) ? { companions: [OpenAIContainerKeepAlive.companion(access)] } : {}),
         };
       }
 
@@ -297,6 +366,11 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
       if (dialect === 'openrouter' && access.orRequireParameters)
         chatCompletionsBody.provider = { ...chatCompletionsBody.provider, require_parameters: true };
 
+      // [OpenRouter] its counter of executed server tool calls covers every tool: fetches can be told apart only when
+      // the fetch tool is requested and web search is the only other server tool
+      const ortFetchCountable = dialect === 'openrouter' && !!chatCompletionsBody.tools?.some(tool => tool.type === 'openrouter:web_fetch')
+        && chatCompletionsBody.tools.every(tool => !tool.type.startsWith('openrouter:') || tool.type === 'openrouter:web_search' || tool.type === 'openrouter:web_fetch');
+
       return {
         request: {
           ...openAIAccess(access, model.id, OPENAI_API_PATHS.chatCompletions),
@@ -304,7 +378,7 @@ export async function createChatGenerateDispatch(access: AixAPI_Access, model: A
           body: chatCompletionsBody,
         },
         demuxerFormat: streaming ? 'fast-sse' : null,
-        chatGenerateParse: streaming ? createOpenAIChatCompletionsChunkParser() : createOpenAIChatCompletionsParserNS(),
+        chatGenerateParse: streaming ? createOpenAIChatCompletionsChunkParser(ortFetchCountable) : createOpenAIChatCompletionsParserNS(ortFetchCountable),
       };
 
   }
@@ -367,8 +441,11 @@ export async function createChatGenerateResumeDispatch(access: AixAPI_Access, re
     case 'groq':
     case 'lmstudio':
     case 'localai':
+    case 'metaai':
     case 'mistral':
+    case 'modular':
     case 'moonshot':
+    case 'nvidianim':
     case 'ollama':
     case 'perplexity':
     case 'sakanaai':

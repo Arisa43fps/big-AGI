@@ -4,7 +4,7 @@
  */
 // [client-side] throw immediately if imported
 if (typeof window !== 'undefined')
-  throw new Error('[DEV] env.server: server module should never be imported on the client.');
+  throw new Error('[DEV] env.server: server module should never be imported on the client. (--turbopack skips the webpack() client mocks - use `npm run dev`.)');
 
 // noinspection ES6PreferShortImport - because this is included by `next.config.ts` and build would not find this file with ~/...
 import { createEnv } from '../modules/3rdparty/t3-env';
@@ -55,9 +55,9 @@ export const env = createEnv({
 
     // LLM: AWS Bedrock (bearer token OR IAM credentials)
     BEDROCK_BEARER_TOKEN: z.string().optional(), // Bedrock long-term API key (ABSK...) - takes priority over IAM credentials; short-term keys only work for runtime, not model listing
-    BEDROCK_ACCESS_KEY_ID: z.string().optional(),
+    BEDROCK_ACCESS_KEY_ID: z.string().optional(), // IAM key pair; not AWS_*: hosts set their own (Vercel reserves AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_REGION)
     BEDROCK_SECRET_ACCESS_KEY: z.string().optional(),
-    BEDROCK_SESSION_TOKEN: z.string().optional(), // required with the other 2 on corporate accounts sometimes
+    BEDROCK_SESSION_TOKEN: z.string().optional(), // temporary credentials only (ASIA... key id), from the same set as the pair above
     BEDROCK_REGION: z.string().optional(),
 
     // LLM: Cerebras
@@ -76,11 +76,22 @@ export const env = createEnv({
     LOCALAI_API_HOST: z.url().optional(),
     LOCALAI_API_KEY: z.string().optional(),
 
+    // LLM: Meta AI
+    METAAI_API_KEY: z.string().optional(),
+    METAAI_API_HOST: z.url().optional(),
+
     // LLM: Mistral
     MISTRAL_API_KEY: z.string().optional(),
 
+    // LLM: Modular
+    MODULAR_API_KEY: z.string().optional(),
+
     // LLM: Moonshot AI
     MOONSHOT_API_KEY: z.string().optional(),
+
+    // LLM: NVIDIA NIM (build.nvidia.com hosted, or self-hosted NIM/vLLM)
+    NVIDIANIM_API_KEY: z.string().optional(),
+    NVIDIANIM_API_HOST: z.url().optional(),
 
     // LLM: Ollama
     OLLAMA_API_HOST: z.url().optional(),
@@ -100,10 +111,6 @@ export const env = createEnv({
 
     // LLM: xAI
     XAI_API_KEY: z.string().optional(),
-
-
-    // Helicone - works on both OpenAI and Anthropic vendors
-    HELICONE_API_KEY: z.string().optional(),
 
 
     // Browsing Service

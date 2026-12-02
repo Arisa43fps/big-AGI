@@ -3,11 +3,10 @@ import * as z from 'zod/v4';
 import type { AixAPI_Model, AixAPIChatGenerate_Request, AixMessages_ChatMessage, AixParts_DocPart, AixTools_ToolDefinition, AixTools_ToolsPolicy } from '../../../api/aix.wiretypes';
 import { GeminiWire_API_Generate_Content, GeminiWire_ContentParts, GeminiWire_Messages, GeminiWire_Safety, GeminiWire_ToolDeclarations } from '../../wiretypes/gemini.wiretypes';
 
-import { aixSpillSystemToUser, approxDocPart_To_String, approxInReferenceTo_To_XMLString } from './adapters.common';
+import { AIX_MISSING_TOOL_RESULT_TEXT, aixSpillSystemToUser, approxDocPart_To_String, approxInReferenceTo_To_XMLString } from './adapters.common';
 
 
 // configuration
-const hotFixSingleImagePartFirst = true; // https://ai.google.dev/gemini-api/docs/image-understanding#tips-best-practices
 const hotFixReplaceEmptyMessagesWithEmptyTextPart = true;
 
 // [Gemini 3, 2025-11-20] Bypass dummy thoughtSignature for Gemini 3+ validation
@@ -69,6 +68,9 @@ export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: A
   // Chat Messages
   const contents: TRequest['contents'] = _toGeminiContents(chatGenerate.chatSequence, api3RequiresSignatures);
 
+  // Pair every interior functionCall with a functionResponse, or the request is rejected wholesale
+  _pairInteriorFunctionCalls(contents);
+
   // constrained output modes - only JSON (not tool invocations for now)
   const jsonOutputEnabled = !!model.strictJsonOutput || jsonOutput;
   const jsonOutputSchema = model.strictJsonOutput?.schema;
@@ -77,7 +79,7 @@ export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: A
   // Construct the request payload
   const payload: TRequest = {
     contents,
-    safetySettings: _toGeminiSafetySettings(geminiSafetyThreshold),
+    safetySettings: geminiSafetySettings(geminiSafetyThreshold),
     systemInstruction,
     generationConfig: {
       stopSequences: undefined, // (default, optional)
@@ -89,6 +91,8 @@ export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: A
       topP: undefined, // (default, optional)
       topK: undefined, // (default, optional)
     },
+    // [Gemini, 2026-10-26, hypothesis: the field is accepted on every model, its effect on the logs is not observable] generateContent logs requests to AI Studio by default on paid projects created from this date - the request field overrides the project setting
+    store: false,
   };
 
   // Top-P instead of temperature
@@ -99,7 +103,7 @@ export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: A
 
   // Thinking models: thinking budget and show thoughts
   const thinkingLevel = model.reasoningEffort; // ?? model.vndGeminiThinkingLevel;
-  if (thinkingLevel === 'none' || thinkingLevel === 'xhigh' || thinkingLevel === 'max') // domain validation
+  if (thinkingLevel === 'none' || thinkingLevel === 'max') // domain validation
     throw new Error(`Gemini API does not support '${thinkingLevel}' thinking level`);
 
   if (thinkingLevel || model.vndGeminiThinkingBudget !== undefined /*|| model.vndGeminiShowThoughts === true*/) {
@@ -155,6 +159,10 @@ export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: A
 
     // activate audio (/only) output
     payload.generationConfig!.responseModalities = noTextOutput ? ['AUDIO'] : ['TEXT', 'AUDIO'];
+
+    // [Gemini, 2026-11-09] TTS is single-turn: any request with more than one content is rejected (400 "Multiturn chat is not enabled"), so only the last turn is spoken
+    if (noTextOutput)
+      payload.contents = payload.contents.slice(-1);
 
     // default voice config - list here: https://ai.google.dev/gemini-api/docs/speech-generation#voices
     payload.generationConfig!.speechConfig = {
@@ -253,12 +261,17 @@ export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: A
   const _noToolContextCirculation = ['gemini-2.', '-image', 'nano-banana', 'deep-research'];
   const hasToolContextCirculation = !_noToolContextCirculation.some((p) => model.id.includes(p));
 
-  // [NO-CIRCULATION] can't combine hosted + custom tools with restrictive policies - custom wins -> wipe hosted if any
-  const hasUserRestrictivePolicy = chatGenerate.toolsPolicy?.type === 'any' /* || chatGenerate.toolsPolicy?.type === 'function_call' - DISABLED 2026-07-17, see ToolsPolicy_schema */;
-  // NOTE: we may have to remove the 'hasUserRestrictivePolicy' as some models seem to not want any other tool when user tools are set
-  if (_addedHostedTools && hasUserTools && !hasToolContextCirculation && hasUserRestrictivePolicy) {
+  // [NO-CIRCULATION] can't combine hosted + custom tools, regardless of policy (400 "Built-in tools ... and Function Calling cannot be combined") - custom wins -> wipe hosted if any
+  if (_addedHostedTools && hasUserTools && !hasToolContextCirculation) {
+    // Not wired (deciding per vendor): the user is not told. When it is, the adapter takes the dispatch's `notices` array
+    // (ChatGenerateDispatch.notices) and adds, with the names of the tools it removes:
+    //   notices.push({
+    //     p: 'vnt', nt: 'input-transform', itt: 'tools-dropped', tools: ['googleSearch'], level: 'warn',
+    //     text: 'Google Search was not sent',
+    //     detail: 'This model cannot combine its built-in tools with function tools: the function tools were sent.',
+    //   });
     _addedHostedTools = false;
-    payload.tools = undefined; // wipe
+    payload.tools = computerUseEnv ? payload.tools?.filter(tool => 'computerUse' in tool) : undefined; // wipe, except Computer Use: client-side, and its models 400 without it
   }
 
   // Function Calls
@@ -298,6 +311,56 @@ export function aixToGeminiGenerateContent(model: AixAPI_Model, _chatGenerate: A
 type TRequest = GeminiWire_API_Generate_Content.Request;
 
 
+/**
+ * Anti-wedge: a model `functionCall` with no `functionResponse` for it in the next user content is a
+ * 400 ("the number of function response parts should be equal to the number of function call parts")
+ * that rejects the whole request. The orphan lives in stored history (a run that failed/aborted
+ * before the tool ran, or a tool no client processor claimed), so every later turn replays it and
+ * gets the same 400 - the conversation is bricked until the message is deleted.
+ *
+ * Synthesizes the stub prescribed in kb/modules/AIX-stateless-roundtrip-retention.md (cat-1), which
+ * also retro-heals conversations already poisoned in users' stores. No-op when well-formed.
+ * The LAST content is skipped: a trailing call is the in-flight call of an agentic loop.
+ * `executableCode` (hosted code execution) is untouched: it is answered by Gemini itself.
+ */
+function _pairInteriorFunctionCalls(contents: GeminiWire_Messages.Content[]): void {
+  for (let i = 0; i < contents.length - 1; i++) {
+    const content = contents[i];
+    if (content.role !== 'model') continue;
+
+    // client tool calls of this turn, in wire order
+    const functionCalls: { id?: string, name: string }[] = [];
+    for (const part of content.parts)
+      if ('functionCall' in part)
+        functionCalls.push({ id: part.functionCall.id, name: part.functionCall.name });
+    if (!functionCalls.length) continue;
+
+    // the responses must be in the next content: if that isn't a user turn, insert one to hold them
+    let responsesContent = contents[i + 1];
+    if (responsesContent.role !== 'user') {
+      responsesContent = { role: 'user', parts: [] };
+      contents.splice(i + 1, 0, responsesContent);
+    }
+
+    // match on the call id (always emitted by this adapter), falling back to the function name
+    const answeredKeys = new Set<string>();
+    for (const part of responsesContent.parts)
+      if ('functionResponse' in part)
+        answeredKeys.add(part.functionResponse.id ?? part.functionResponse.name);
+
+    const orphanCalls = functionCalls.filter(fc => !answeredKeys.has(fc.id ?? fc.name));
+    if (!orphanCalls.length) continue;
+
+    // head-insert, in functionCall order: responses lead the user turn, ahead of any user content
+    console.log(`[Gemini] Pairing ${orphanCalls.length} orphan functionCall part(s) with a placeholder functionResponse (contents.${i})`);
+    responsesContent.parts.unshift(...orphanCalls.map(fc => GeminiWire_ContentParts.FunctionResponsePart({
+      id: fc.id,
+      name: fc.name,
+      response: { output: AIX_MISSING_TOOL_RESULT_TEXT },
+    })));
+  }
+}
+
 function _toGeminiContents(chatSequence: AixMessages_ChatMessage[], apiRequiresSignatures: boolean): GeminiWire_Messages.Content[] {
 
   // Remove messages that are made of empty parts
@@ -309,19 +372,7 @@ function _toGeminiContents(chatSequence: AixMessages_ChatMessage[], apiRequiresS
     const isModelMessage = message.role === 'model';
     const baseRole: GeminiWire_Messages.Content['role'] = isModelMessage ? 'model' : 'user';
 
-    let messageParts: AixMessages_ChatMessage['parts'][number][] = message.parts;
-    if (
-      hotFixSingleImagePartFirst &&
-      messageParts.filter(part => part.pt === 'inline_image').length === 1 // only 1 image part
-    ) {
-      // https://ai.google.dev/gemini-api/docs/image-understanding#tips-best-practices
-      // "When using a single image with text, place the text prompt after the image part in the contents array."
-      messageParts = [...messageParts].sort((a, b) => {
-        if (a.pt === 'inline_image' && b.pt !== 'inline_image') return -1;
-        if (a.pt !== 'inline_image' && b.pt === 'inline_image') return 1;
-        return 0;
-      });
-    }
+    const messageParts = message.parts;
 
     // Gemini requires tool_response (FunctionResponse/CodeExecutionResult) in 'user' Content,
     // but tool_invocation (FunctionCall/ExecutableCode) in 'model' Content. For model messages
@@ -372,6 +423,13 @@ function _toGeminiContents(chatSequence: AixMessages_ChatMessage[], apiRequiresS
             partRequiresSignature = true;
           break;
 
+        case 'media_url':
+          // URL-referenced video (YouTube or direct https): native fileData - Google fetches it server-side.
+          // FUTURE: when the wire part regains clipStartSec/clipEndSec/fps, lower them to the third
+          // FileDataPart arg (videoMetadata: startOffset '<n>s' / endOffset / fps - probe-verified, clips bill only the slice)
+          parts.push(GeminiWire_ContentParts.FileDataPart(part.url, part.mimeType));
+          break;
+
         case 'doc':
           parts.push(_toApproximateGeminiDocPart(part));
           break;
@@ -414,7 +472,7 @@ function _toGeminiContents(chatSequence: AixMessages_ChatMessage[], apiRequiresS
             case 'code_execution':
               if (invocation.language?.toLowerCase() !== 'python')
                 console.warn('Gemini only supports Python code execution, but got:', invocation.language);
-              parts.push(GeminiWire_ContentParts.ExecutableCodePart('PYTHON', invocation.code));
+              parts.push(GeminiWire_ContentParts.ExecutableCodePart('PYTHON', invocation.code, part.id));
               break;
             default:
               const _exhaustiveCheck: never = invocation;
@@ -448,7 +506,7 @@ function _toGeminiContents(chatSequence: AixMessages_ChatMessage[], apiRequiresS
               parts.push(GeminiWire_ContentParts.FunctionResponsePart({ id: part.id, name: part.response.name, response: functionResponseResponse }));
               break;
             case 'code_execution':
-              parts.push(GeminiWire_ContentParts.CodeExecutionResultPart(!part.error ? 'OUTCOME_OK' : 'OUTCOME_FAILED', toolErrorPrefix + part.response.result));
+              parts.push(GeminiWire_ContentParts.CodeExecutionResultPart(!part.error ? 'OUTCOME_OK' : 'OUTCOME_FAILED', toolErrorPrefix + part.response.result, part.id));
               break;
             default:
               const _exhaustiveCheck: never = part.response;
@@ -472,7 +530,7 @@ function _toGeminiContents(chatSequence: AixMessages_ChatMessage[], apiRequiresS
         // if not applied yet, and required for this part type, apply bypass dummy and warn
         else if (partRequiresSignature) {
           // Without this, images that are generated by other (non-signed) models/tools will cause errors:
-          // << [Service Issue] Gemini: Upstream responded with HTTP 400 Bad Request - Image part is missing a thought_signature in content position 12, part position 1. Please refer to https://ai.google.dev/gemini-api/docs/thought-signatures#model-behavior for more details. >>
+          // << HTTP 400: Image part is missing a thought_signature in content position 12, part position 1. Please refer to https://ai.google.dev/gemini-api/docs/thought-signatures#model-behavior for more details. >>
           tsTarget.thoughtSignature = GEMINI_BYPASS_THOUGHT_SIGNATURE;
           // [Gemini 3, 2025-11-20] Cross-provider or edited content warning
           console.log(`[Gemini 3] ${part.pt} missing thoughtSignature - bypass applied`);
@@ -567,7 +625,7 @@ function _toGeminiToolConfig(itp: AixTools_ToolsPolicy): NonNullable<TRequest['t
   }
 }
 
-function _toGeminiSafetySettings(threshold: GeminiWire_Safety.HarmBlockThreshold): TRequest['safetySettings'] {
+export function geminiSafetySettings(threshold: GeminiWire_Safety.HarmBlockThreshold): TRequest['safetySettings'] {
   return threshold === 'HARM_BLOCK_THRESHOLD_UNSPECIFIED' ? undefined : [
     { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: threshold },
     { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: threshold },

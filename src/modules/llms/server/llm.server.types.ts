@@ -44,19 +44,19 @@ const PricingChatGenerate_schema = z.object({
   output: TieredPricing_schema.optional(),
   // Future: Perplexity has a cost per request, consider this for future additions
   // perRequest: z.number().optional(), // New field for fixed per-request pricing
-  cache: z.discriminatedUnion('cType', [
-    z.object({
-      cType: z.literal('ant-bp'), // [Anthropic] Breakpoint-based caching
-      read: TieredPricing_schema,
-      write: TieredPricing_schema,
-      duration: z.number(),
-    }),
-    z.object({
-      cType: z.literal('oai-ac'), // [OpenAI] Automatic Caching
-      read: TieredPricing_schema,
-      // write: TieredPricing_schema, // Not needed, as it's the same as input cost, i.e. = 0
-    }),
-  ]).optional(),
+  // prompt cache, one shape for every vendor - see DPricingChatGenerate['cache'] (llms.pricing.ts) for the field semantics
+  cache: z.object({
+    read: TieredPricing_schema,
+    write: TieredPricing_schema.optional(), // absent = writes bill as plain input
+    duration: z.number().optional(), // seconds, informational
+    // wire compatibility: clients built before 2026-09-03 switch on this tag and throw without it - derived by the server
+    // (llmsWireCompatCacheTag), dropped by current clients on ingest (llm.client.ts). TODO: delete after 2026-12-03, all three sites
+    cType: z.enum(['ant-bp', 'oai-ac']).optional(),
+  }).optional(),
+  // per-call server tool fees, $ per 1,000 calls - see DPricingChatGenerate['tools']
+  tools: z.object({
+    webSearch: z.number().optional(),
+  }).optional(),
   // Not for the server-side, computed on the client only
   // _isFree: z.boolean().optional(),
 });
@@ -82,7 +82,6 @@ const ModelParameterSpec_schema = z.object({
     'llmVndOaiEffort',
     'llmVndMiscEffort',
     // Anthropic
-    'llmVndAnt1MContext',
     'llmVndAntCodeSandbox',
     'llmVndAntInfSpeed',
     'llmVndAntSkills',
@@ -94,6 +93,9 @@ const ModelParameterSpec_schema = z.object({
     'llmVndAntWebSearchMaxUses',
     // Bedrock
     'llmVndBedrockAPI',
+    // DeepSeek
+    'llmVndDeepseekReadUrl',
+    'llmVndDeepseekWebSearch',
     // Gemini
     'llmVndGeminiAgentViz',
     'llmVndGeminiAspectRatio',
@@ -103,19 +105,22 @@ const ModelParameterSpec_schema = z.object({
     'llmVndGeminiImageSize',
     'llmVndGeminiMediaResolution',
     'llmVndGeminiThinkingBudget',
-    // 'llmVndGeminiUrlContext',
+    'llmVndGeminiUrlContext',
     // Moonshot
     'llmVndMoonshotWebSearch',
     // OpenAI
     'llmVndOaiReasoningMode',
     'llmVndOaiRestoreMarkdown',
+    'llmVndOaiServiceTier',
     'llmVndOaiVerbosity',
     'llmVndOaiWebSearchContext',
     'llmVndOaiWebSearchGeolocation',
     'llmVndOaiImageGeneration',
     'llmVndOaiCodeInterpreter',
     // OpenRouter
+    'llmVndOrtWebFetch',
     'llmVndOrtWebSearch',
+    'llmVndOrtWebToolsAdvanced',
     // Perplexity
     'llmVndPerplexityDateFilter',
     'llmVndPerplexitySearchMode',
@@ -132,6 +137,7 @@ const ModelParameterSpec_schema = z.object({
   // special params
   enumValues: z.array(z.string()).optional(), // restrict enum values for this model
   rangeOverride: z.tuple([z.number(), z.number()]).optional(), // [min, max]
+  enumOverlayXPrice: z.record(z.string(), z.number()).optional(), // this model's rates for some enum values, layered over the registry definition's enumXPrice
 });
 
 export const ModelDescription_schema = z.object({
@@ -168,9 +174,31 @@ export type OrtVendorLookupResult = {
 
 /// ListModels Response
 
+/**
+ * What the vendor told about the API key and its account while listing. Facts only: the client words them. Every field
+ * is optional: vendors tell different things, and most tell nothing.
+ */
+export type ListModelsAccessStatus = z.infer<typeof ListModelsAccessStatus_schema>;
+const ListModelsAccessStatus_schema = z.object({
+  freeModelsOnly: z.enum(['free-tier', 'key-limit-zero']).optional(), // the key can call the free models only, and why (a free key, or one limited to $0): the priced ones are listed hidden
+  freeRequestsPerDay: z.number().optional(), // what the free models allow this key
+});
+
+export type ListModelsResponse = z.infer<typeof ListModelsResponse_schema>;
 export const ListModelsResponse_schema = z.object({
   models: z.array(ModelDescription_schema),
+  accessStatus: ListModelsAccessStatus_schema.optional(),
 });
+
+
+/// Upstream resource ids
+
+/**
+ * A vendor-issued id (file, container, skill, stored response) that the server places in an upstream URL path,
+ * on a request that carries the caller's key or the server's. Plain tokens only: with '/', '.', '?' or '%' an id
+ * would address another endpoint of the vendor API.
+ */
+export const UpstreamResourceId_schema = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/, 'invalid id');
 
 
 /// File Metadata Response

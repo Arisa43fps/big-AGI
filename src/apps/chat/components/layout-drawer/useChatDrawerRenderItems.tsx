@@ -6,7 +6,7 @@ import type { DFolder } from '~/common/stores/folders/store-chat-folders';
 import { DMessage, DMessageUserFlag, MESSAGE_FLAG_STARRED, messageFragmentsReduceText, messageHasUserFlag, messageUserFlagToEmoji } from '~/common/stores/chat/chat.message';
 import { conversationTitle, DConversationId } from '~/common/stores/chat/chat.conversation';
 import { createTimeBucketClassifierEn } from '~/common/util/timeUtils';
-import { isAttachmentFragment, isContentOrAttachmentFragment, isDocPart, isImageRefPart, isZyncAssetImageReferencePart } from '~/common/stores/chat/chat.fragments';
+import { isAttachmentFragment, isContentOrAttachmentFragment, isDocPart, isImagePart } from '~/common/stores/chat/chat.fragments';
 import { shallowEquals } from '~/common/util/hooks/useShallowObject';
 import { useChatStore } from '~/common/stores/chat/store-chats';
 
@@ -49,7 +49,7 @@ function messageHasDocAttachmentFragments(message: DMessage): boolean {
 
 function messageHasImageFragments(message: DMessage): boolean {
   return message.fragments.some(fragment => isContentOrAttachmentFragment(fragment) && (
-    isZyncAssetImageReferencePart(fragment.part) || isImageRefPart(fragment.part)
+    isImagePart(fragment.part)
   ));
 }
 
@@ -57,11 +57,13 @@ function messageHasStarredFragments(message: DMessage): boolean {
   return messageHasUserFlag(message, MESSAGE_FLAG_STARRED);
 }
 
-// Returns a string with the pane indices where the conversation is also open, or false if it's not
-function findOpenInViewIndices(chatPanesConversationIds: DConversationId[], ourId: DConversationId): string | false {
+/**
+ * Returns a string with the pane indices where the conversation is also open, or false if it's not
+ */
+function _findViewIndices(viewConversationId: DConversationId, chatPanesConversationIds: (DConversationId | null)[]): string | false {
   if (chatPanesConversationIds.length <= 1) return false;
   return chatPanesConversationIds.reduce((acc: string[], id, idx) => {
-    if (id === ourId)
+    if (id === viewConversationId)
       acc.push((idx + 1).toString());
     return acc;
   }, []).join(', ') || false;
@@ -82,7 +84,7 @@ export function isDrawerSearching(filterByQuery: string): { isSearching: boolean
  */
 export function useChatDrawerRenderItems(
   activeConversationId: DConversationId | null,
-  chatPanesConversationIds: DConversationId[],
+  chatPanesConversationIds: (DConversationId | null)[],
   filterByQuery: string,
   activeFolder: DFolder | null,
   allFolders: DFolder[],
@@ -91,10 +93,12 @@ export function useChatDrawerRenderItems(
   filterHasImageAssets: boolean,
   filterHasDocFragments: boolean,
   filterIsArchived: boolean,
+  filterOlderThanDays: number | null,
   grouping: ChatNavGrouping,
   searchSorting: ChatSearchSorting,
   showRelativeSize: boolean,
   searchDepth: ChatSearchDepth,
+  queryIncludeArchived: boolean,
 ): ChatDrawerRenderItems {
 
   // state
@@ -115,19 +119,25 @@ export function useChatDrawerRenderItems(
 
   return useChatStore(({ conversations: convPreFilter }) => {
 
+      const { isSearching, lcTextQuery } = isDrawerSearching(filterByQuery);
+
       // filter 0: archival status
-      const conversations = filterIsArchived ? convPreFilter.filter(c => !!c.isArchived)
-        : convPreFilter.filter(c => !c.isArchived);
+      const conversations =
+        isSearching && queryIncludeArchived ? convPreFilter
+          : filterIsArchived ? convPreFilter.filter(c => !!c.isArchived)
+            : convPreFilter.filter(c => !c.isArchived);
 
       // filter 1: select all conversations or just the ones in the active folder
       const conversationsInFolder = !activeFolder ? conversations
         : conversations.filter(_c => activeFolder.conversationIds.includes(_c.id));
 
-      // filter 2: preparation: lowercase the query
-      const { isSearching, lcTextQuery } = isDrawerSearching(filterByQuery);
+      // filter 1.5: last-activity older than the selected cutoff
+      const ageCutoffMs = filterOlderThanDays === null ? null : Date.now() - filterOlderThanDays * 24 * 60 * 60 * 1000;
+      const conversationsInAge = ageCutoffMs === null ? conversationsInFolder
+        : conversationsInFolder.filter(_c => (_c.updated || _c.created || 0) < ageCutoffMs);
 
       // transform (the conversations into ChatNavigationItemData) + filter2 (if searching)
-      const chatNavItems = conversationsInFolder
+      const chatNavItems = conversationsInAge
         .map((_c): ChatNavigationItemData | null => {
 
           // optimized reduction to find stars/images/docs/and lowercased text for search
@@ -153,7 +163,7 @@ export function useChatDrawerRenderItems(
 
           // rich properties
           const title = conversationTitle(_c);
-          const isAlsoOpen = findOpenInViewIndices(chatPanesConversationIds, _c.id);
+          const isAlsoOpen = _findViewIndices(_c.id, chatPanesConversationIds);
 
           // set the frequency counters if filtering is enabled
           let searchFrequency: number = 0;
@@ -294,12 +304,13 @@ export function useChatDrawerRenderItems(
                 : filterHasImageAssets ? 'No image results'
                   : filterHasStars ? 'No starred results'
                     : filterIsArchived ? 'No archived conversations'
-                      : isSearching ? 'Text not found'
-                        : 'No conversations in folder',
+                      : filterOlderThanDays !== null ? 'No older conversations'
+                        : isSearching ? 'Text not found'
+                          : 'No conversations in folder',
         });
       } else {
         // filtering reminder (will be rendered with a clear button too)
-        if (filterHasBeamOpen || filterHasStars || filterHasImageAssets || filterHasDocFragments || filterIsArchived) {
+        if (filterHasBeamOpen || filterHasStars || filterHasImageAssets || filterHasDocFragments || filterIsArchived || filterOlderThanDays !== null) {
           renderNavItems.unshift({
             type: 'nav-item-info-message',
             message: `${filterIsArchived ? 'Showing' : 'Filtering by'} ${[
@@ -308,6 +319,7 @@ export function useChatDrawerRenderItems(
               filterHasImageAssets && 'images',
               filterHasDocFragments && 'attachments',
               filterIsArchived && 'archived',
+              filterOlderThanDays !== null && 'age',
             ].filter(Boolean).join(', ')}`,
           });
         }

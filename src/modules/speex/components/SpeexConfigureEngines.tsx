@@ -9,18 +9,18 @@
 
 import * as React from 'react';
 
-import { Box, IconButton, ListItemDecorator, MenuItem, Option, Select, Typography } from '@mui/joy';
+import { Box, Divider, IconButton, ListItemDecorator, MenuItem, Option, Select, Typography } from '@mui/joy';
 // import AutoModeIcon from '@mui/icons-material/AutoMode';
-import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import KeyIcon from '@mui/icons-material/Key';
 import LinkIcon from '@mui/icons-material/Link';
 import RecordVoiceOverRoundedIcon from '@mui/icons-material/RecordVoiceOverRounded';
 
 import { ButtonServiceAdd } from '~/common/components/ButtonServiceAdd';
 import { CloseablePopup } from '~/common/components/CloseablePopup';
-import { ConfirmationModal } from '~/common/components/modals/ConfirmationModal';
+import { ConfirmIconButton } from '~/common/components/ConfirmIconButton';
 import { ElevenLabsIcon } from '~/common/components/icons/vendors/ElevenLabsIcon';
 import { FormLabelStart } from '~/common/components/forms/FormLabelStart';
+import { GeminiIcon } from '~/common/components/icons/vendors/GeminiIcon';
 import { InworldIcon } from '~/common/components/icons/vendors/InworldIcon';
 import { LocalAIIcon } from '~/common/components/icons/vendors/LocalAIIcon';
 import { OpenAIIcon } from '~/common/components/icons/vendors/OpenAIIcon';
@@ -30,11 +30,15 @@ import { themeZIndexOverMobileDrawer } from '~/common/app.theme';
 import type { DSpeexEngineAny, DSpeexVendorType } from '../speex.types';
 import { SpeexConfigureEngineFull } from './SpeexConfigureEngineFull';
 import { SpeexSystemTest } from './SpeexSystemTest';
-import { speexAreCredentialsValid, useSpeexEngines, useSpeexGlobalEngine, useSpeexStore } from '../store-module-speex';
+import { speexAreCredentialsValid, speexEngineShutdown, speexVendorShutdown, useSpeexEngines, useSpeexGlobalEngine, useSpeexStore } from '../store-module-speex';
+import { speexShutdownNotice } from './SpeexEngineSelect';
+import { PhRamble } from '~/common/components/icons/phosphor/PhRamble';
+import { PhVoice } from '~/common/components/icons/phosphor/PhVoice';
 
 
 const VENDOR_INFO: { [key in DSpeexVendorType]: { label: string; description: string; icon: React.ElementType; addable?: boolean } } = {
   elevenlabs: { label: 'ElevenLabs', description: 'Premium voices', icon: ElevenLabsIcon, addable: true },
+  gemini: { label: 'Gemini', description: '2000+ voices', icon: GeminiIcon, addable: true },
   inworld: { label: 'Inworld', description: 'Expressive AI voices', icon: InworldIcon, addable: true },
   localai: { label: 'LocalAI', description: 'Self-hosted TTS', icon: LocalAIIcon, addable: true },
   openai: { label: 'OpenAI', description: 'Reliable', icon: OpenAIIcon, addable: true },
@@ -113,7 +117,6 @@ function _sourceIcon(engine: DSpeexEngineAny): React.ElementType | null {
 export function SpeexConfigureEngines(props: { isMobile: boolean }) {
 
   // state
-  const [confirmDeleteEngine, setConfirmDeleteEngine] = React.useState<DSpeexEngineAny | null>(null);
   const [addMenuAnchor, setAddMenuAnchor] = React.useState<HTMLElement | null>(null);
   const [showSystemTest, setShowSystemTest] = React.useState(false);
 
@@ -127,6 +130,7 @@ export function SpeexConfigureEngines(props: { isMobile: boolean }) {
   // derived state
   const hasEngines = engines.length > 0;
   const warnInvalidConfig = !!activeEngine && !speexAreCredentialsValid(activeEngine.credentials);
+  const activeShutdown = activeEngine ? speexEngineShutdown(activeEngine) : null;
   // const isPinned = !!explicitEngineId && engines.some(e => e.engineId === explicitEngineId);
 
 
@@ -159,46 +163,33 @@ export function SpeexConfigureEngines(props: { isMobile: boolean }) {
       useSpeexStore.getState().updateEngine(activeEngineId, updates);
   }, [activeEngineId]);
 
-  const handleDeleteActive = React.useCallback((event: React.MouseEvent) => {
+  const handleDeleteActive = React.useCallback(() => {
     if (!activeEngine || activeEngine.isAutoDetected || activeEngine.isAutoLinked) return;
-
-    // shift+click skips confirmation
-    if (event.shiftKey)
-      return useSpeexStore.getState().deleteEngine(activeEngine.engineId);
-
-    setConfirmDeleteEngine(activeEngine);
+    useSpeexStore.getState().deleteEngine(activeEngine.engineId);
   }, [activeEngine]);
-
-  const handleConfirmDelete = React.useCallback(() => {
-    if (!confirmDeleteEngine) return;
-
-    useSpeexStore.getState().deleteEngine(confirmDeleteEngine.engineId);
-
-    setConfirmDeleteEngine(null);
-  }, [confirmDeleteEngine]);
-
-  const handleCancelDelete = React.useCallback(() => {
-    setConfirmDeleteEngine(null);
-  }, []);
 
 
   return <>
+
+    <Divider inset='context' sx={{ mt: 0.5, mb: 1 }}>Voice Generation<PhVoice sx={{ fontSize: 'lg', ml: 1, color: 'text.tertiary' }} /></Divider>
 
     {/* Row: "Speech Generation" label  +  Select + Add dropdown */}
     <Box sx={_styles.row}>
 
       <Box onClick={event => event.shiftKey && setShowSystemTest(on => !on)}>
         <FormLabelStart
-          title='Voice generation'
+          title='Generation'
           description={
             !activeEngine ? 'Please add engine'
               : warnInvalidConfig ? 'Incomplete'
-                : 'Active Engine'
+                : activeShutdown?.isPast ? 'Unavailable'
+                  : 'Active Engine'
           }
           tooltip={
             !activeEngine ? 'Voice service required. Start by adding one with the "+" button.'
               : warnInvalidConfig ? 'Credentials are invalid or incomplete'
-                : undefined
+                : activeShutdown ? speexShutdownNotice(activeEngine.vendorType, activeShutdown).full
+                  : undefined
           }
           tooltipWarning={true}
         />
@@ -206,17 +197,9 @@ export function SpeexConfigureEngines(props: { isMobile: boolean }) {
 
       <Box sx={_styles.selectGroup}>
 
-        {/* Delete - only shown for manually-added engines */}
+        {/* Delete - only shown for manually-added engines; keyed so switching engines disarms it */}
         {activeEngine && !activeEngine.isAutoLinked && !activeEngine.isAutoDetected && (
-          <TooltipOutlined title={`Remove ${activeEngine.label}`}>
-            <IconButton
-              variant='plain'
-              color='neutral'
-              onClick={handleDeleteActive}
-            >
-              <DeleteOutlineIcon />
-            </IconButton>
-          </TooltipOutlined>
+          <ConfirmIconButton key={activeEngine.engineId} tooltip={`Remove ${activeEngine.label}`} onConfirm={handleDeleteActive} />
         )}
 
         <Select
@@ -224,7 +207,7 @@ export function SpeexConfigureEngines(props: { isMobile: boolean }) {
           disabled={!hasEngines}
           value={activeEngineId}
           onChange={handleSelectEngine}
-          color={warnInvalidConfig ? 'danger' : 'neutral'}
+          color={warnInvalidConfig || activeShutdown?.isPast ? 'danger' : activeShutdown ? 'warning' : 'neutral'}
           // endDecorator={!hasEngines ? undefined :
           //   <TooltipOutlined title={isPinned ? 'Switch to Auto' : 'Currently in Auto'}>
           //     <IconButton color={isPinned ? 'primary' : undefined} variant={isPinned ? 'solid' : undefined} onClick={handleSetAuto}>
@@ -291,14 +274,17 @@ export function SpeexConfigureEngines(props: { isMobile: boolean }) {
         .filter(([, info]) => info.addable)
         .map(([vendorType, info]) => {
           const { icon: VendorIcon } = info;
+          const shutdown = speexVendorShutdown(vendorType); // shown with the reason, and not addable once past
           return (
-            <MenuItem key={vendorType} onClick={() => handleAddEngine(vendorType)} sx={_styles.addMenuItem}>
+            <MenuItem key={vendorType} disabled={shutdown?.isPast} onClick={() => handleAddEngine(vendorType)} sx={_styles.addMenuItem}>
               <ListItemDecorator>
                 <VendorIcon />
               </ListItemDecorator>
               <Box sx={_styles.addMenuItemContent}>
                 <Typography level='title-md' sx={_styles.addMenuItemName}>{info.label}</Typography>
-                <Typography level='body-sm' sx={_styles.addMenuItemDescription}>{info.description}</Typography>
+                <Typography level='body-sm' color={!shutdown ? undefined : shutdown.isPast ? 'danger' : 'warning'} sx={_styles.addMenuItemDescription}>
+                  {!shutdown ? info.description : speexShutdownNotice(vendorType, shutdown).short}
+                </Typography>
               </Box>
             </MenuItem>
           );
@@ -311,19 +297,6 @@ export function SpeexConfigureEngines(props: { isMobile: boolean }) {
         engine={activeEngine}
         isMobile={props.isMobile}
         onUpdate={handleEngineUpdate}
-      />
-    )}
-
-    {/* Delete confirmation */}
-    {!!confirmDeleteEngine && (
-      <ConfirmationModal
-        open
-        onClose={handleCancelDelete}
-        onPositive={handleConfirmDelete}
-        lowStakes
-        noTitleBar
-        confirmationText={<>Remove <strong>{confirmDeleteEngine.label}</strong>? This cannot be undone.</>}
-        positiveActionText='Remove'
       />
     )}
 

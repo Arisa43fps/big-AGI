@@ -1,5 +1,5 @@
 import { DMessage, messageFragmentsReduceText } from './chat.message';
-import { isVoidThinkingFragment } from './chat.fragments';
+import { isVoidThinkingFragment, type DMessageFragmentVendorStateKnown } from './chat.fragments';
 
 
 // configuration
@@ -18,6 +18,8 @@ const _CHARS_PER_TOKEN = 4; // rough cross-vendor heuristic to bring provider-re
  *    placeholder (e.g. "I'm planning right now"), so it badly under-represents real thinking
  *
  * text is measured directly from content fragments (reliable); total = text + chosen reasoning.
+ *
+ * TODO: verify TOutR reliability, and whether the encrypted byte length tracks it, before trusting this ranking.
  */
 export interface MsgMeasureSizes {
   // ranking dimensions (character-equivalent)
@@ -71,16 +73,30 @@ export function messageMeasureSizes(message: DMessage | undefined): MsgMeasureSi
         for (const blob of fragment.part.redactedData)
           reasoningEncBytes += _b64ApproxBytes(blob);
     }
-    // per-fragment vendor reasoning sidecars (opaque/encrypted): Gemini signature, OpenAI/xAI reasoning items
+    // per-fragment vendor reasoning sidecars (opaque/encrypted): Gemini signature, Responses-dialect reasoning items
     const vs = 'vendorState' in fragment ? fragment.vendorState : undefined;
     if (vs) {
-      if (vs.gemini?.thoughtSignature)
-        reasoningEncBytes += _b64ApproxBytes(vs.gemini.thoughtSignature);
-      if (vs.openai?.reasoningItem?.encryptedContent)
-        reasoningEncBytes += _b64ApproxBytes(vs.openai.reasoningItem.encryptedContent);
-      if (vs.xai?.reasoningItem?.encryptedContent)
-        reasoningEncBytes += _b64ApproxBytes(vs.xai.reasoningItem.encryptedContent);
-      // NOTE: add more in the future if we have vendor state on a Fragment which contains reasoning
+      // exhaustive over the known namespaces: a key added to DMessageFragmentVendorStateKnown fails the never check
+      // below until handled here; keys at rest that are not known (index signature) fall into default and are skipped
+      for (const key of Object.keys(vs)) {
+        const vendor = key as keyof DMessageFragmentVendorStateKnown;
+        switch (vendor) {
+          case 'gemini':
+            if (vs.gemini?.thoughtSignature)
+              reasoningEncBytes += _b64ApproxBytes(vs.gemini.thoughtSignature);
+            break;
+          case 'metaai':
+          case 'openai':
+          case 'sakanaai':
+          case 'xai':
+            if (vs[vendor]?.reasoningItem?.encryptedContent)
+              reasoningEncBytes += _b64ApproxBytes(vs[vendor].reasoningItem.encryptedContent);
+            break;
+          default:
+            const _exhaustiveCheck: never = vendor;
+            break;
+        }
+      }
     }
   }
 

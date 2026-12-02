@@ -10,6 +10,7 @@ const _safeUA = isBrowser ? window.navigator?.userAgent.toLowerCase() || '' : ''
 // Frontend Environment Classification
 export const Is = {
   Desktop: !/mobile|android|iphone|ipad|ipod/.test(_safeUA),
+  Electron: isBrowser && !!((window as any).electron || (window as any).process?.type === 'renderer' || _safeUA.includes('electron')),
   Browser: {
     Brave: isBrowser && !!(navigator as any).brave,
     Chrome: _safeUA.includes('chrome') || _safeUA.includes('crios'),
@@ -37,6 +38,8 @@ export const Is = {
     // the 413 "edge network" limit) on self-hosted deployments sitting behind nginx/other reverse proxies.
     VercelFromFrontend: (process.env.NEXT_PUBLIC_DEPLOYMENT_TYPE ?? '').startsWith('vercel'),
   },
+  // first-run UI, banners, analytics and news fetches step aside
+  Automated: _isAutomated(),
 } as const;
 
 
@@ -52,6 +55,25 @@ export const BrowserLang = {
 
 
 /**
+ * Dev builds only (production folds this to false): the page is driven by automation - WebDriver/CDP sets
+ * navigator.webdriver (Playwright, Puppeteer, Selenium, headless Chrome) - or the URL says so: ?automation=1
+ * forces it on (e.g. an extension-driven browser), ?automation=0 off (a test of the first-run UI), for the tab.
+ */
+function _isAutomated(): boolean {
+  if (process.env.NODE_ENV !== 'development' || !isBrowser) return false;
+  try {
+    const param = new URLSearchParams(window.location.search).get('automation');
+    if (param === '1' || param === '0') sessionStorage.setItem('app-automation', param);
+    const forced = sessionStorage.getItem('app-automation');
+    if (forced) return forced === '1';
+  } catch {
+    // storage unavailable: the browser signal decides
+  }
+  // noinspection PointlessBooleanExpressionJS
+  return navigator.webdriver === true;
+}
+
+/**
  * Returns 'true' if the application is being executed as a 'PWA' (e.g., installed, stand-alone)
  */
 export function isPwa(): boolean {
@@ -62,7 +84,7 @@ export function isPwa(): boolean {
  * Generates a human-readable device name with improved accuracy.
  * Handles browser precedence correctly, considers PWA status.
  *
- * Examples: "Windows Edge", "iPhone Safari", "Android Chrome (App)"
+ * Examples: "Windows (Edge)", "iPhone (Safari)", "Android (Chrome App)"
  */
 export function generateDeviceName(): string {
   if (!isBrowser) return 'Server';
@@ -104,11 +126,51 @@ export function generateDeviceName(): string {
 
   // Check for PWA status
   const isPwaInstalled = isPwa();
-  const pwaIndicator = isPwaInstalled ? ' (App)' : '';
 
-  // Format the name based on platform and browser
-  return `${platform} ${browser}${pwaIndicator}`;
+  // Format: platform first, browser (+ App form) as the parenthetical
+  return `${platform} (${browser}${isPwaInstalled ? ' App' : ''})`;
 }
+
+
+/**
+ * Pure UA device classifier - works on ANY UA string (e.g. other devices' server-observed UAs);
+ * the module-level `Is` above covers only the local browser.
+ *
+ * Conservative by design ("no risk"): each axis is asserted only on unambiguous tokens, else
+ * 'unknown'. Accepted bounded ambiguity: desktop-mode iPads (the default since iPadOS 13) send a
+ * Macintosh UA and classify as macos/computer - by decision, we don't chase iPads. Desktop vs
+ * laptop is NOT derivable from any signal (UA, client hints, anything) - hence one 'computer'.
+ */
+export function classifyUA(userAgent: string | null | undefined): UADeviceClass {
+  const ua = (userAgent || '').toLowerCase();
+  if (!ua) return { os: 'unknown', form: 'unknown' };
+
+  const os: UADeviceOS =
+    /ip(hone|od|ad)/.test(ua) ? 'ios'
+      : ua.includes('android') ? 'android'
+        : ua.includes('windows') ? 'windows'
+          : /macintosh|mac os x/.test(ua) ? 'macos'
+            : (ua.includes('cros') || ua.includes('linux')) ? 'linux' // ChromeOS folded into linux
+              : 'unknown';
+
+  const form: UAFormFactor =
+    /ipad|tablet/.test(ua) ? 'tablet'
+      : os === 'android' ? (ua.includes('mobile') ? 'phone' : 'tablet') // Android convention: no 'mobile' token = tablet
+        : /iphone|ipod|mobile/.test(ua) ? 'phone'
+          : (os === 'windows' || os === 'macos' || os === 'linux') ? 'computer'
+            : 'unknown';
+
+  return { os, form };
+}
+
+export interface UADeviceClass {
+  os: UADeviceOS;
+  form: UAFormFactor;
+}
+
+export type UADeviceOS = 'windows' | 'macos' | 'ios' | 'android' | 'linux' | 'unknown';
+export type UAFormFactor = 'phone' | 'tablet' | 'computer' | 'unknown';
+
 
 /// Web Share ///
 
@@ -122,6 +184,7 @@ export function webShare(title: string, text: string, url: string, onShared?: ()
       .share({ title, text, url })
       .then(() => onShared?.())
       .catch((error) => {
+        if (error?.name === 'AbortError') return; // the user dismissed the share sheet
         console.error('Error sharing', error);
         alert('Sharing failed. This browser may not support sharing.');
       });

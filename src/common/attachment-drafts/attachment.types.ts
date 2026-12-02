@@ -10,8 +10,9 @@ import type { DMessageId } from '~/common/stores/chat/chat.message';
 export type AttachmentDraft = {
   readonly id: AttachmentDraftId;
   readonly source: AttachmentDraftSource,
-  label: string;  // what's written in the button, such as a web page `title`
-  ref: string;    // will be used in ```ref\n...``` for instance the web page `url`
+  label: string;  // THE name, and what's written in the button - derived from the source (web page `title`, filename, ...) until the user renames it
+  labelUserSet?: boolean; // set by Rename: `label` is user-owned - conversions derive doc titles and LLM-facing refs from it instead of the source
+  ref: string;    // the source reference (web page `url`, file path, ...) - provenance, not affected by renames
 
   inputLoading: boolean;
   inputError: string | null;
@@ -40,6 +41,11 @@ export type AttachmentDraft = {
   //   altText?: string; // Alternative text for images for screen readers
   // };
 };
+
+/** Still loading its input or converting it: the draft has no final fragments yet, so a take now would drop it. */
+export function attachmentDraftIsBusy(draft: AttachmentDraft): boolean {
+  return draft.inputLoading || draft.outputsConverting;
+}
 
 export type AttachmentDraftId = string;
 
@@ -176,6 +182,7 @@ export type AttachmentDraftConverterType =
   | 'image-original' | 'image-resized-high' | 'image-resized-low' | 'image-ocr' | 'image-caption' | 'image-to-default'
   | 'pdf-auto' | 'pdf-text' | 'pdf-images' | 'pdf-images-ocr' | 'pdf-text-and-images'
   | 'docx-to-html'
+  | 'xlsx-to-text'
   | 'url-page-text' | 'url-page-markdown' | 'url-page-html' | 'url-page-null' | 'url-page-image'
   | 'youtube-transcript' | 'youtube-transcript-simple'
   | 'ego-fragments-inlined'
